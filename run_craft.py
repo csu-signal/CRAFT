@@ -824,6 +824,142 @@ def condition_tag(condition, policy_path=None, random_seed=0, policy_filter=True
 
 
 # ─────────────────────────────────────────
+# START STATES (--start_states)
+# ─────────────────────────────────────────
+# Each game can start from an empty board or with one director's wall already
+# built. A director's wall is the three outer cells that director faces.
+WALL_CELLS = {
+    "D1": ["(0,0)", "(1,0)", "(2,0)"],   # left wall
+    "D2": ["(0,0)", "(0,1)", "(0,2)"],   # back wall
+    "D3": ["(0,2)", "(1,2)", "(2,2)"],   # right wall
+}
+START_STATES = ("empty", "D1", "D2", "D3")
+_START_ALIASES = {
+    "empty": "empty", "none": "empty", "blank": "empty",
+    "d1": "D1", "d1wall": "D1", "wall-d1": "D1", "left": "D1",
+    "d2": "D2", "d2wall": "D2", "wall-d2": "D2", "back": "D2",
+    "d3": "D3", "d3wall": "D3", "wall-d3": "D3", "right": "D3",
+}
+
+
+def parse_start_states(text):
+    """'empty,D1,D3' -> ['empty', 'D1', 'D3'] ('all' = every start state)."""
+    out = []
+    for raw in (text or "empty").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if raw.lower() == "all":
+            out += [s for s in START_STATES if s not in out]
+            continue
+        st = _START_ALIASES.get(raw.lower().replace("_", "-").replace(" ", ""))
+        if st is None:
+            raise ValueError(f"Unknown start state '{raw}'. Choose from {list(START_STATES)} (or 'all').")
+        if st not in out:
+            out.append(st)
+    return out or ["empty"]
+
+
+def start_state_tag(start_state):
+    """Folder tag; 'empty' has none, so empty-board runs keep their existing folder names."""
+    return "" if start_state in (None, "empty") else f"start-{start_state}wall"
+
+
+def _pos_key(p):
+    """'(0, 1)', '(0,1)', [0, 1] or (0, 1) -> '(0,1)'."""
+    if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(v, int) for v in p):
+        return f"({p[0]},{p[1]})"
+    return re.sub(r"\s+", "", str(p))
+
+
+def _span_pairs(target_spans):
+    """[(layer, pos_a, pos_b, original_entry)] from {layer: [[a, b], ...]}."""
+    out = []
+    for layer, pairs in (target_spans or {}).items():
+        for pair in pairs or []:
+            try:
+                out.append((int(layer), _pos_key(pair[0]), _pos_key(pair[1]), pair))
+            except (TypeError, IndexError, ValueError):
+                continue
+    return out
+
+
+def _span_layer_offset(target, target_spans):
+    """Spans are keyed by layer. Work out whether layer L is stack index L (0) or L-1 (1),
+    by checking which reading puts a large block (code ending in 'l') at both ends of every span."""
+    stacks = {_pos_key(k): v for k, v in target.items()}
+    pairs = _span_pairs(target_spans)
+    if not pairs:
+        return 0
+    for off in (0, 1):
+        def large(pos, layer):
+            stack, i = stacks.get(pos, []), layer - off
+            return 0 <= i < len(stack) and str(stack[i]).endswith("l")
+        if all(large(a, L) and large(b, L) for L, a, b, _ in pairs):
+            return off
+    print("  [start] WARNING: could not match target_spans layers to stack positions; assuming layer = stack index")
+    return 0
+
+
+def wall_prefill_plan(target, target_spans, director):
+    """
+    {cell: height} to prefill so `director`'s wall cells hold their full target
+    stacks. A large block on the wall whose other half sits outside the wall is
+    placed whole, so the cell it spans to is filled up to (and including) that
+    block; this repeats until no large block is left half-placed.
+    """
+    stacks = {_pos_key(k): v for k, v in target.items()}
+    off = _span_layer_offset(target, target_spans)
+    partner = {}
+    for L, a, b, _ in _span_pairs(target_spans):
+        partner[(a, L - off)] = b
+        partner[(b, L - off)] = a
+    heights = {c: len(stacks.get(c, [])) for c in WALL_CELLS[director]}
+    changed = True
+    while changed:
+        changed = False
+        for cell, h in list(heights.items()):
+            for i in range(h):
+                other = partner.get((cell, i))
+                if other is not None and heights.get(other, 0) < i + 1:
+                    heights[other] = i + 1
+                    changed = True
+    return {c: h for c, h in heights.items() if h > 0}, off
+
+
+def apply_wall_start(game_state, target, target_spans, director):
+    """Build `director`'s wall (from the target) on the game's board before turn 1."""
+    heights, off = wall_prefill_plan(target, target_spans, director)
+    key_of = {_pos_key(k): k for k in target}
+    board = game_state.current_structure
+    for cell, h in heights.items():
+        k = key_of.get(cell, cell)
+        board[k] = copy.deepcopy(list(target[k][:h]))
+    if not isinstance(getattr(game_state, "current_spans", None), dict):
+        game_state.current_spans = {}
+    spans_added = 0
+    for L, a, b, entry in _span_pairs(target_spans):
+        i = L - off
+        if heights.get(a, 0) > i and heights.get(b, 0) > i:
+            layer_key = next((k for k in target_spans if str(k) == str(L)), L)
+            have = game_state.current_spans.setdefault(layer_key, [])
+            if not any({_pos_key(e[0]), _pos_key(e[1])} == {a, b} for e in have):
+                have.append(copy.deepcopy(entry))
+                spans_added += 1
+    extra = sorted(c for c in heights if c not in WALL_CELLS[director])
+    return {
+        "director": director,
+        "wall_cells": WALL_CELLS[director],
+        "filled_heights": heights,
+        "extra_cells_for_large_blocks": extra,   # cells off the wall, filled to finish a large block
+        "blocks_placed": sum(heights.values()),
+        "blocks_in_target": sum(len(v) for v in target.values()),
+        "spans_added": spans_added,
+        "span_layer_offset": off,
+    }
+
+
+# ─────────────────────────────────────────
 # MAIN EXPERIMENT RUNNER
 # ─────────────────────────────────────────
 
@@ -856,6 +992,7 @@ def run_craft_experiments(
     builder_max_consecutive_errors = 3,
     builder_max_tokens = None,
     builder_one_line_instruction = True,
+    start_state = "empty",
 ):
     os.makedirs(output_dir, exist_ok=True)
     current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -912,10 +1049,12 @@ def run_craft_experiments(
         'builder_tool_use': builder_tool_use,
         'ref_fix'        : REF_FIX,
         'director_format': DIRECTOR_FORMAT,
+        'builder_prompt' : BUILDER_PROMPT.value,
         'use_common_ground': use_common_ground,
         'run'            : run,
         'max_tokens'     : max_tokens,
         'partial_completion': lastPartType,
+        'start_state'    : start_state,          # empty, or the director whose wall is prebuilt
         # utterance selection
         'condition'      : condition,
         'policy_path'    : str(policy_path) if policy_path else None,
@@ -948,6 +1087,7 @@ def run_craft_experiments(
     with open(md_path, 'w') as f:
         f.write(f"# CRAFT Results — {sample['structure']}\n\n")
         f.write(f"Condition: {condition}\n\n")
+        f.write(f"Start state: {start_state}\n\n")
 
     # ── Run each structure ────────────────────────────────────
     for idx, structure_data in enumerate(tqdm(target_structures_list)):
@@ -1048,6 +1188,7 @@ def run_craft_experiments(
                 policy_filter = policy_filter,
                 recommend_template = recommend_template,
                 builder_max_consecutive_errors = builder_max_consecutive_errors,
+                start_state = start_state,
             )
         except Exception as e:
             if is_config_error(e):
@@ -1060,6 +1201,7 @@ def run_craft_experiments(
                 'turns_taken': 0,
                 'final_progress': 0.0,
                 'condition': condition,
+                'start_state': start_state,
             }
 
         all_results['games'].append(game_result)
@@ -1067,6 +1209,7 @@ def run_craft_experiments(
         with open(md_path, 'a') as f:
             f.write(f"\n## {structure_data['id']}\n")
             f.write(f"- Condition: {condition}\n")
+            f.write(f"- Start state: {start_state}\n")
             f.write(f"- Turns: {game_result['turns_taken']}\n")
             f.write(f"- Progress: {game_result.get('final_progress', 0):.3f}\n")
             f.write(f"- Completed: {game_result.get('completed', False)}\n")
@@ -1111,7 +1254,7 @@ def run_single_game(
     policy_filter = True,
     recommend_template = DEFAULT_RECOMMEND_TEMPLATE,
     builder_max_consecutive_errors = 3,
-
+    start_state = "empty",
 ):
     requestCount = 0
     # Builder API errors (the call itself failed, not an unparseable reply).
@@ -1145,6 +1288,25 @@ def run_single_game(
                      for d, rows in recomputed.items()}
     compare_views("TARGET VIEW CONSISTENCY BEFORE GAME STARTS", target_director_views, raw_views)
 
+    # ── Start state: optionally prebuild one director's wall ──
+    start_info = None
+    if start_state not in (None, "empty"):
+        start_info = apply_wall_start(game_state, target_structure, target_spans, start_state)
+        view_now = game_state.get_director_views().get(start_state)
+        start_info["wall_view_matches_target"] = (view_now == recomputed.get(start_state))
+        print(f"  [start] {start_state} wall prebuilt: {start_info['blocks_placed']}/"
+              f"{start_info['blocks_in_target']} blocks, heights {start_info['filled_heights']}"
+              + (f" (off-wall cells filled for large blocks: {start_info['extra_cells_for_large_blocks']})"
+                 if start_info['extra_cells_for_large_blocks'] else "")
+              + f", {start_info['spans_added']} span(s)")
+        print(f"  [start] board: {json.dumps(game_state.current_structure)}")
+        if not start_info["wall_view_matches_target"]:
+            print(f"  [start] NOTE: {start_state}'s view of the prebuilt board differs from its target view "
+                  f"(a taller cell behind the wall can show through). The wall cells themselves match the target.")
+        if game_state.is_complete():
+            print("  [start] WARNING: the prebuilt wall already completes this structure.")
+            start_info["already_complete"] = True
+
 
     conversation_history = []
 
@@ -1162,11 +1324,16 @@ def run_single_game(
         'stopping_reason'     : 'max_turns_reached',
         'partialCompletion'   : partComplete,
         'condition'           : condition,
+        'start_state'         : start_state or "empty",
+        'start_info'          : start_info,
+        'start_structure'     : copy.deepcopy(game_state.current_structure),
+        'start_spans'         : copy.deepcopy(game_state.current_spans),
     }
 
     if(partComplete):
         lastPartType = game_state.partType
-        game_results['partialCompletionCategory'] = game_state.partType
+        game_results['partialCompletionCategory'] = (
+            game_state.partType if start_info is None else f"{start_state}_wall")
 
     for d in director_agents.values():
         game_results[d.director_id + " Archetype"] = d.archetype
@@ -1200,7 +1367,7 @@ def run_single_game(
 
     # ── MAIN LOOP ─────────────────────────────────────────────
     for turn in range(max_turns):
-        print(f"\n--- Turn {turn+1}/{max_turns} [condition={condition}] ---")
+        print(f"\n--- Turn {turn+1}/{max_turns} [condition={condition}, start={start_state}] ---")
         game_state.increment_turn()
         turn_token_start = len(TOKEN_LEDGER.records)
         cValues = {}
@@ -1648,7 +1815,7 @@ def run_single_game(
 
     game_results['progress_summary'] = game_state.get_progress_summary()
 
-    print(f"\nGame done [{condition}]: {game_results['turns_taken']} turns, "
+    print(f"\nGame done [{condition}, start={start_state}]: {game_results['turns_taken']} turns, "
           f"progress={game_results['final_progress']:.3f}, "
           f"completed={game_results['completed']}")
 
@@ -1715,6 +1882,10 @@ if __name__ == "__main__":
     parser.add_argument("--max_tokens",     type=int, default=None,
                         help="Override max output tokens for director (overrides per-model defaults)")
     # ── Utterance-selection conditions ────────────────────────
+    parser.add_argument("--start_states",   type=str, default="empty",
+                        help="Comma list of board start states, each run as its own pass: empty (default), "
+                             "D1 (left wall prebuilt), D2 (back wall), D3 (right wall), or 'all'. "
+                             "Non-empty starts get a _start-<D>wall folder suffix; empty keeps the old names.")
     parser.add_argument("--conditions",     type=str, default="baseline",
                         help="Comma-separated conditions, each run as its own full game per structure: "
                              "'baseline' (Builder hears every director, the original game), 'policy' "
@@ -1835,13 +2006,19 @@ if __name__ == "__main__":
             allow_silent=args.policy_allow_silent,
         )
 
-    def output_dir_for(condition):
-        """'baseline' without --output keeps the original folder, so existing runs line up."""
+    START_STATES_TO_RUN = parse_start_states(args.start_states)
+    print(f"Start states: {START_STATES_TO_RUN}")
+
+    def output_dir_for(condition, start_state="empty"):
+        """'baseline' from an empty board without --output keeps the original folder, so existing runs line up."""
         tag = condition_tag(condition, args.policy_path, args.random_seed,
                             policy_filter=not args.no_policy_filter)
+        stag = start_state_tag(start_state)
         if args.output:
-            return os.path.join(args.output, tag)
+            return os.path.join(args.output, tag + (f"_{stag}" if stag else ""))
         out = BASE_OUTPUT_DIR if condition == "baseline" else f"{BASE_OUTPUT_DIR}_{tag}"
+        if stag:
+            out = f"{out}_{stag}"
         # Estimate runs never write into real result folders.
         return f"{out}_token_estimate" if args.token_estimate else out
 
@@ -1901,8 +2078,9 @@ if __name__ == "__main__":
     print(f"[run] id {RUN_ID}; every model call is logged as it happens to token_calls_{RUN_ID}.jsonl "
           f"in each condition's model folder, next to its game files")
 
-    print(f"Conditions: {CONDITIONS_TO_RUN}  ->  "
-          + ", ".join(f"{c}: {output_dir_for(c)}" for c in CONDITIONS_TO_RUN))
+    print(f"Conditions: {CONDITIONS_TO_RUN} x start states: {START_STATES_TO_RUN}  ->  "
+          + ", ".join(f"{c}/{st}: {output_dir_for(c, st)}"
+                      for c in CONDITIONS_TO_RUN for st in START_STATES_TO_RUN))
 
     LOCAL_MODELS = {
         "mistral-7b":       "mistralai/Mistral-7B-Instruct-v0.3",
@@ -2001,11 +2179,13 @@ if __name__ == "__main__":
     #     pt = get_part_type_for_structure(i, RUN)
     #     print(f"  structure_{i:02d} → {pt}")
 
-    def run_all_structures(director_model_name, condition, shared_model=None, shared_tokenizer=None):
-        output_dir = output_dir_for(condition)
+    def run_all_structures(director_model_name, condition, shared_model=None, shared_tokenizer=None,
+                           start_state="empty"):
+        output_dir = output_dir_for(condition, start_state)
         first_call = len(EST.calls) if EST is not None else 0
         first_record = len(TOKEN_LEDGER.records)
-        TOKEN_LEDGER.set_base(director_model=director_model_name)   # tags every call as it is logged
+        TOKEN_LEDGER.set_base(director_model=director_model_name,    # tags every call as it is logged
+                              start_state=start_state)
         # This condition's token files live with its games:
         #   <condition folder>/<director>_<builder>/token_calls_<run_id>.jsonl
         #   <condition folder>/<director>_<builder>/token_usage_<run_id>.json
@@ -2013,8 +2193,8 @@ if __name__ == "__main__":
         TOKEN_LEDGER.open_log(os.path.join(combo_dir, f"token_calls_{RUN_ID}.jsonl"))
         for structure_index in structure_indices:
             partType = "empty"
-            print(f"\n  [{director_model_name} | {condition}] structure={structure_index}/{n_structures-1} "
-                  f"partType={partType}")
+            print(f"\n  [{director_model_name} | {condition} | start={start_state}] "
+                  f"structure={structure_index}/{n_structures-1} partType={partType}")
             try:
                 results, _ = run_craft_experiments(
                     dataset_path=DATASET_PATH,
@@ -2044,6 +2224,7 @@ if __name__ == "__main__":
                     builder_max_consecutive_errors=args.builder_max_consecutive_errors,
                     builder_max_tokens=args.builder_max_tokens,
                     builder_one_line_instruction=not args.builder_no_one_line_instruction,
+                    start_state=start_state,
                 )
                 print(f"  Done [{director_model_name} | {condition}] structure={structure_index} "
                       f"games={len(results['games'])}")
@@ -2060,13 +2241,15 @@ if __name__ == "__main__":
             for c in EST.calls[first_call:]:
                 c["director_model"] = director_model_name
                 c["condition"] = condition
+                c["start_state"] = start_state
         cond_records = TOKEN_LEDGER.records[first_record:]
         for r in cond_records:
             r["director_model"] = director_model_name
             r["builder_model"] = BUILDER_MODEL
         if cond_records:
             cond_usage = {
-                "run_id": RUN_ID, "condition": condition, "director_model": director_model_name,
+                "run_id": RUN_ID, "condition": condition, "start_state": start_state,
+                "director_model": director_model_name,
                 "builder_model": BUILDER_MODEL, "structures": structure_indices,
                 "call_log": TOKEN_LEDGER.jsonl_path,
                 **token_usage_block(cond_records),
@@ -2075,7 +2258,7 @@ if __name__ == "__main__":
             with open(cond_path, "w") as f:
                 json.dump(cond_usage, f, indent=2)
             tot = cond_usage["totals"]
-            print(f"  [tokens] {condition} ({director_model_name}): {tot.get('calls', 0)} calls, "
+            print(f"  [tokens] {condition}/{start_state} ({director_model_name}): {tot.get('calls', 0)} calls, "
                   f"{tot.get('input_tokens_total', tot.get('input_tokens', 0))} in / "
                   f"{tot.get('output_tokens', 0)} out -> {cond_path}")
 
@@ -2084,8 +2267,10 @@ if __name__ == "__main__":
         for model_name in models_to_run_api:
             print(f"\n{'='*60}\nAPI DIRECTOR: {model_name}\n{'='*60}")
             for condition in CONDITIONS_TO_RUN:
-                print(f"\n{'-'*60}\nCONDITION: {condition}\n{'-'*60}")
-                run_all_structures(director_model_name=model_name, condition=condition)
+                for start_state in START_STATES_TO_RUN:
+                    print(f"\n{'-'*60}\nCONDITION: {condition} | START: {start_state}\n{'-'*60}")
+                    run_all_structures(director_model_name=model_name, condition=condition,
+                                       start_state=start_state)
 
     elif DIRECTOR_MODE == "local":
         for model_name, model_path in models_to_run_local.items():
@@ -2102,13 +2287,15 @@ if __name__ == "__main__":
 
             # All conditions reuse the loaded model, so it is loaded only once.
             for condition in CONDITIONS_TO_RUN:
-                print(f"\n{'-'*60}\nCONDITION: {condition}\n{'-'*60}")
-                run_all_structures(
-                    director_model_name=model_name,
-                    condition=condition,
-                    shared_model=shared_model,
-                    shared_tokenizer=shared_tokenizer,
-                )
+                for start_state in START_STATES_TO_RUN:
+                    print(f"\n{'-'*60}\nCONDITION: {condition} | START: {start_state}\n{'-'*60}")
+                    run_all_structures(
+                        director_model_name=model_name,
+                        condition=condition,
+                        shared_model=shared_model,
+                        shared_tokenizer=shared_tokenizer,
+                        start_state=start_state,
+                    )
 
             print(f"\nReleasing {model_name} from memory...")
             try:
@@ -2125,6 +2312,7 @@ if __name__ == "__main__":
         estimate["sample"] = {
             "director_models": list(models_to_run_api) or list(models_to_run_local),
             "builder": BUILDER_MODEL, "conditions": CONDITIONS_TO_RUN,
+            "start_states": START_STATES_TO_RUN,
             "structures": structure_indices, "max_turns": MAX_TURNS, "builder_tools": USE_TOOLS,
             "estimate_backend": args.estimate_backend,
             "estimate_model": args.estimate_model if args.estimate_backend == "ollama" else None,
@@ -2136,6 +2324,7 @@ if __name__ == "__main__":
         print("\n" + "=" * 60 + "\nTOKEN ESTIMATE (tokens already scaled by CORRECTION)\n" + "=" * 60)
         print(json.dumps(estimate, indent=2))
         print(f"\nSample: {len(structure_indices)} structure(s) x {len(CONDITIONS_TO_RUN)} condition(s) "
+              f"x {len(START_STATES_TO_RUN)} start state(s) "
               f"x {len(estimate['sample']['director_models'])} director model(s), up to {MAX_TURNS} turns. "
               f"Scale by (full run size / sample size). Saved to {est_path}")
 
@@ -2148,8 +2337,11 @@ if __name__ == "__main__":
             "run_id": RUN_ID,
             "call_logs": TOKEN_LEDGER.log_paths,       # one per condition/model folder
             "by_condition_role": summarize_token_records(TOKEN_LEDGER.records, ("condition", "role")),
+            "by_start_state_condition_role": summarize_token_records(
+                TOKEN_LEDGER.records, ("start_state", "condition", "role")),
             "sample": {"director_models": list(models_to_run_api) or list(models_to_run_local),
                        "builder": BUILDER_MODEL, "conditions": CONDITIONS_TO_RUN,
+                       "start_states": START_STATES_TO_RUN,
                        "structures": structure_indices, "max_turns": MAX_TURNS,
                        "token_estimate": bool(args.token_estimate)},
             "totals": summarize_token_records(TOKEN_LEDGER.records, ()).get("all", {}),
