@@ -1011,16 +1011,20 @@ def run_craft_experiments(
     print(f"\nLoaded: {sample['id']} (complexity={sample['complexity']})")
     print(f"Metadata: {sample['metadata']}")
     
-    # the dataset's views must match the generator, whatever the mode (catches stale datasets)
-    recomputed_views = get_director_views_fn(sample["structure"])
-    assert sample["director_views"] == recomputed_views, (
-        f"director_views stored for {sample['id']} differ from get_director_views(structure)")
+    # Target views are recomputed WITH the spans, so a large block whose partner the
+    # director can see shows as size 2 (the current-board view already does this)
+    recomputed_views = get_director_views_fn(sample["structure"], spans=target_spans)
+    if sample["director_views"] != recomputed_views:
+        no_span_views = get_director_views_fn(sample["structure"])
+        why = ("stored without spans (old dataset)" if sample["director_views"] == no_span_views
+               else "differ from get_director_views(structure, spans) -- stale dataset?")
+        print(f"  [views] director_views stored for {sample['id']} {why}; using the recomputed views")
 
     if REF_FIX:    # fixed: D2 and D3 get their views in the order their prompts state
-        stored_views = sample["director_views"]
+        stored_views = recomputed_views
     else:           # original CRAFT behaviour: D2 and D3 rows reversed
         stored_views = {d: ({row: items[::-1] for row, items in rows.items()} if d in ("D2", "D3") else rows)
-                        for d, rows in sample["director_views"].items()}
+                        for d, rows in recomputed_views.items()}
 
     target_structures_list = [{
         'id'            : sample['id'],
@@ -1276,10 +1280,15 @@ def run_single_game(
     )
 
     # ── Sanity check: stored views vs recomputed ──────────────
+    # Swap in the target's spans too: the game state's views size large blocks
+    # from current_spans, which are empty (or partial) at this point.
     tmp = copy.deepcopy(game_state.current_structure)
+    tmp_spans = copy.deepcopy(game_state.current_spans)
     game_state.current_structure = copy.deepcopy(target_structure)
+    game_state.current_spans = copy.deepcopy(target_spans)
     recomputed = game_state.get_director_views()
     game_state.current_structure = tmp
+    game_state.current_spans = tmp_spans
 
     if REF_FIX:
         raw_views = recomputed
@@ -1301,8 +1310,8 @@ def run_single_game(
               + f", {start_info['spans_added']} span(s)")
         print(f"  [start] board: {json.dumps(game_state.current_structure)}")
         if not start_info["wall_view_matches_target"]:
-            print(f"  [start] NOTE: {start_state}'s view of the prebuilt board differs from its target view "
-                  f"(a taller cell behind the wall can show through). The wall cells themselves match the target.")
+            print(f"  [start] WARNING: {start_state}'s view of the prebuilt wall differs from its target view: "
+                  f"{json.dumps(view_now)} vs {json.dumps(recomputed.get(start_state))}")
         if game_state.is_complete():
             print("  [start] WARNING: the prebuilt wall already completes this structure.")
             start_info["already_complete"] = True
@@ -1826,16 +1835,16 @@ if __name__ == "__main__":
     load_dotenv()
 
     parser = argparse.ArgumentParser(description="CRAFT Runner")
-    parser.add_argument("--mode",           type=str, default="local",
+    parser.add_argument("--mode",           type=str, default="api",
                         choices=["api", "local"],
                         help="Director mode: 'api' for frontier models, 'local' for open-weight")
-    parser.add_argument("--director",       type=str, default=None,
+    parser.add_argument("--director",       type=str, default="claude-haiku-5-5",
                         help="Specific director model to run (api: model name, local: key from LOCAL_MODELS)")
-    parser.add_argument("--builder",        type=str, default="gpt-4o-mini",
+    parser.add_argument("--builder",        type=str, default="claude-haiku-5-5",
                         help="Builder model name")
     parser.add_argument("--builderPrompt",  type=str, default="Base",
                             help="Builder prompt add in name")
-    parser.add_argument("--dataset",        type=str, default="/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json",
+    parser.add_argument("--dataset",        type=str, default="data/structures_dataset_20.json",
                         help="Path to structures dataset JSON")
     parser.add_argument("--output",         type=str, default=None,
                         help="Output directory (default: auto-generated from builder model)")
@@ -1851,7 +1860,7 @@ if __name__ == "__main__":
                         help="Disable builder tool use (simulate_move)")
     parser.add_argument("--ref_fix",       action="store_true",
                         help="Give D2 and D3 their views in the order their prompts state")
-    parser.add_argument("--director_format", choices=["think", "message"], default="think",
+    parser.add_argument("--director_format", choices=["think", "message"], default="message",
                         help="Director reply format: 'think' (default; <think> + <message>, as in earlier runs) "
                              "or 'message' (a <message> block only; avoids <think>-triggered refusals).")
     parser.add_argument("--builder_max_consecutive_errors", type=int, default=3,

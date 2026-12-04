@@ -395,8 +395,10 @@ def get_director_views(structure, spans=None):
         block = stack[layer]
         color = COLOR_NAMES.get(block[0], "none")
 
+        # Large blocks need the spans to know their partner. Spans loaded from
+        # JSON have string layer keys ("0"), so accept both int and str keys.
         if block.endswith('l') and spans:
-            layer_spans = spans.get(layer, [])
+            layer_spans = spans.get(layer, spans.get(str(layer), []))
             partner = next(
                 (b if a == coord else a
                  for a, b in layer_spans if coord in (a, b)),
@@ -575,7 +577,7 @@ def generate_dataset(n=100, seed=42):
             print(f"  WARNING structure {i}: {errors}")
             continue
 
-        views  = get_director_views(structure)
+        views  = get_director_views(structure, spans)   # without spans every large block looks small
         total  = sum(len(s) for s in structure.values())
         filled = sum(1 for s in structure.values() if s)
         complexity = 'simple' if total <= 22 else 'medium' if total <= 24 else 'complex'
@@ -615,7 +617,7 @@ if __name__ == "__main__":
         for e in errors:
             print(f"    - {e}")
 
-        views = get_director_views(structure)
+        views = get_director_views(structure, spans)
         print(f"\n  Director Views:")
         for d, dv in views.items():
             print(f"    {d}:")
