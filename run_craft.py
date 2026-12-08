@@ -208,17 +208,22 @@ class PolicySelector:
         self.hist = {d: [] for d in DIRECTOR_IDS}
         self._pending = None
 
-    def score_turn(self, turn_number, board_before, messages: Dict[str, str], speaking: List[str]):
+    def score_turn(self, turn_number, board_before, messages: Dict[str, str], speaking: List[str],
+                   spans_before=None):
         before = copy.deepcopy(board_before)
         self._pending = {
             d: self.scorer.make_arm(d, messages.get(d, ""), turn_number, self.structure_id,
                                     self.combo, before, before, tag=0,
-                                    sat=self.sat_fn(d, before))
+                                    sat=self.sat_fn(d, before), spans=spans_before)
             for d in DIRECTOR_IDS
         }
         if not speaking:
             return None, None, None
-        scores = self.scorer.score({d: self.hist[d] + [self._pending[d]] for d in DIRECTOR_IDS})
+        hist = {d: self.hist[d] + [self._pending[d]] for d in DIRECTOR_IDS}
+        agree = getattr(self.scorer.features, "agree_slots", None)
+        if agree is not None and getattr(self.scorer.features.config, "AGREE_FEATURES", False):
+            agree.link_peers(hist)                 # agreement slots read the other directors' arms
+        scores = self.scorer.score(hist)
         chosen, raw = self.scorer.choose(scores, speaking)
         return chosen, raw, scores
 
@@ -233,6 +238,7 @@ class PolicySelector:
             arm.constraint = Belief(0 if followed is None else (1 if d == followed else -1))
             arm.structureAfter = copy.deepcopy(board_after)
             arm.moveFailed = "True" if move_failed else ""
+            arm.heardAlone = followed == d                 # item 10: followed alone this turn
             self.hist[d].append(arm)
         self._pending = None
 
@@ -1485,7 +1491,8 @@ def run_single_game(
             policy_choice = None
             if policy_selector is not None:
                 chosen, raw, scores = policy_selector.score_turn(
-                    turn + 1, turn_data['structure_before'], messages, speaking)
+                    turn + 1, turn_data['structure_before'], messages, speaking,
+                    spans_before=turn_data['spans_before'])
                 if chosen is not None:
                     policy_choice = chosen
                     selection['policy'] = {

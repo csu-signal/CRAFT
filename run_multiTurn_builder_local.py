@@ -1153,14 +1153,13 @@ def execute_step(
 POLICY_MODULES = ("config", "arm_state", "features", "models")
 # Imported too when present: its load_exported_policy is the project's own
 # loader for self-describing exports (arch + feature_layout blocks).
-OPTIONAL_POLICY_MODULES = ("pipeline_cache",)
+OPTIONAL_POLICY_MODULES = ("pipeline_cache", "craft_ingest")
 # Feature settings recorded in an export's feature_layout that are read from the
 # environment when config.py is imported. They are set from the checkpoint
 # before that import, so one config.py serves pooled/unpooled and any
 # FEATURE_MODE/FEATURE_TIER without hand edits. (USE_POOLED_HISTORY only takes
 # effect if config.py reads it from the environment; see the error below.)
-LAYOUT_ENV_KEYS = ("FEATURE_MODE", "FEATURE_TIER", "USE_POOLED_HISTORY", "PLACE_FEATURES")
-
+LAYOUT_ENV_KEYS = ("FEATURE_MODE","FEATURE_TIER","USE_POOLED_HISTORY","PLACE_FEATURES","KEPT_RECORD","KEPT_DROP","RUNAWAY_SLOTS","AGREE_FEATURES","ACTION_FEATURES")
 
 def find_policy_code_dir(policy_path: Path, given: Optional[Path]) -> Path:
     candidates = [given] if given else [policy_path.parent, policy_path.parent.parent, Path.cwd()]
@@ -1237,6 +1236,7 @@ class PolicyScorer:
             self.features = mods["features"]
             self.models = mods["models"]
             self.arm_mod = mods["arm_state"]
+            self.ingest = mods.get("craft_ingest")   # get_chosen: the training-time follow tags
             self.model, self.sat_mean, self.sat_std, self.loader = \
                 self._load_policy(ckpt, policy_path, mods.get("pipeline_cache"))
         finally:
@@ -1377,7 +1377,7 @@ class PolicyScorer:
 
     # -- arm states ---------------------------------------------------------
     def make_arm(self, d, utterance, t, structure_id, combo, before, after,
-                 tag=0, sat=0.0, move_failed=""):
+                 tag=0, sat=0.0, move_failed="", spans=None):
         A = self.arm_mod
         arm = A.ArmState(
             speaker=f"{d}_message", structure=structure_id, modelCombo=combo,
@@ -1386,6 +1386,7 @@ class PolicyScorer:
             structureBefore=copy.deepcopy(before), structureAfter=copy.deepcopy(after),
         )
         arm.moveFailed = move_failed
+        arm.spansBefore = copy.deepcopy(spans) if spans is not None else None
         return arm
 
     def craft_histories(self, craft_index, structure_id, director_model, upto_turn,
@@ -1397,8 +1398,19 @@ class PolicyScorer:
             r = craft_index.get((s, structure_id, director_model))
             if r is None:
                 continue
-            self.append_craft_turn(hist, r, s, structure_id, combo, sat_fn, after_fn(s))
+            self.append_craft_turn(hist, r, s, structure_id, combo, sat_fn, after_fn(s),
+                                   chosen=self.recorded_chosen(r))
         return hist
+        
+    def recorded_chosen(self, row):
+        """The director the training ingest credits with this recorded turn
+        (craft_ingest.get_chosen), as 'D1'/'D2'/'D3', or '' when it credits nobody
+        (append_craft_turn then tags every director -1, as training does). None if
+        the policy folder has no craft_ingest.py: tag 0 for everyone, as before."""
+        if self.ingest is None:
+            return None
+        line, _ = self.ingest.get_chosen(row)
+        return next((d for d in DIRECTORS if line.startswith(f"{d}_message:")), "")
 
     def append_craft_turn(self, hist, row, t, structure_id, combo, sat_fn, after,
                           chosen=None, move_failed=None):
