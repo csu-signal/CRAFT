@@ -90,6 +90,24 @@ def view_distance(curr, targ):
                     mism += 1
     return mism, total
 
+# ─────────────────────────────────────────
+# COMPLETION (--completion)
+# ─────────────────────────────────────────
+# views    (default): the game is done when the board, seen from each director's
+#                     side, matches that director's target view (colour and size of
+#                     every cell.) Cells no director can
+#                     see, (1,1) and (2,1), don't affect it.
+# progress (old):     the environment's is_complete(): overall_progress >= 0.95,
+#                     scored against the full target structure, interior included.
+# Both are computed and logged every turn whichever one ends the game.
+COMPLETION_RULE = "views"
+
+
+def views_mismatches(current_views, target_views):
+    """Cells (over all three directors) whose colour or size differ from the target view."""
+    return view_distance(current_views, target_views)[0]
+
+
 def compare_views(label, a, b):
     if a == b:
         print(f"[OK] {label}: views match")
@@ -1081,6 +1099,7 @@ def run_craft_experiments(
         'builder_one_line_instruction': builder_one_line_instruction,
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
+        'completion_rule': COMPLETION_RULE,
             },
         'games': []
     }
@@ -1222,7 +1241,9 @@ def run_craft_experiments(
             f.write(f"- Start state: {start_state}\n")
             f.write(f"- Turns: {game_result['turns_taken']}\n")
             f.write(f"- Progress: {game_result.get('final_progress', 0):.3f}\n")
-            f.write(f"- Completed: {game_result.get('completed', False)}\n")
+            f.write(f"- Completed ({COMPLETION_RULE}): {game_result.get('completed', False)}"
+                    f" [views match: {game_result.get('views_complete')}, "
+                    f"progress >= 0.95: {game_result.get('progress_complete')}]\n")
             f.write(f"- Stopping reason: {game_result.get('stopping_reason', 'n/a')}\n")
             if game_result.get('selection_summary'):
                 f.write(f"- Selection: {json.dumps(game_result['selection_summary'])}\n")
@@ -1343,6 +1364,11 @@ def run_single_game(
         'start_info'          : start_info,
         'start_structure'     : copy.deepcopy(game_state.current_structure),
         'start_spans'         : copy.deepcopy(game_state.current_spans),
+        'completion_rule'     : COMPLETION_RULE,
+        'views_complete'      : False,   # every director's view matched its target at some point
+        'views_complete_turn' : None,    # first turn after which it did
+        'progress_complete'   : False,   # overall_progress >= 0.95 (the old rule)
+        'progress_complete_turn': None,
     }
 
     if(partComplete):
@@ -1770,8 +1796,24 @@ def run_single_game(
                 )
 
             # ── Completion check ──────────────────────────────
-            if game_state.is_complete():
-                print("  Target achieved!")
+            # Target views in the game state's own order (``recomputed``, built with
+            # the target spans), so --ref_fix doesn't affect the comparison.
+            views_mism = views_mismatches(game_state.get_director_views(), recomputed)
+            views_done = views_mism == 0
+            progress_done = game_state.is_complete()
+            turn_data['views_mismatches_after'] = views_mism
+            turn_data['views_complete'] = views_done
+            turn_data['progress_complete'] = progress_done
+            cValues['View Mismatches'] = views_mism
+            if views_done and game_results['views_complete_turn'] is None:
+                game_results['views_complete'] = True
+                game_results['views_complete_turn'] = turn + 1
+            if progress_done and game_results['progress_complete_turn'] is None:
+                game_results['progress_complete'] = True
+                game_results['progress_complete_turn'] = turn + 1
+            print(f"  [completion] views mismatched: {views_mism}/27; progress rule met: {progress_done}")
+            if (views_done if COMPLETION_RULE == "views" else progress_done):
+                print(f"  Target achieved! ({COMPLETION_RULE} rule)")
                 turn_data['target_achieved'] = True
                 game_results['stopping_reason'] = 'target_achieved'
                 attach_turn_tokens(turn_data, cValues, turn_token_start)
@@ -1827,13 +1869,20 @@ def run_single_game(
     if game_state.progress_tracker.progress_history:
         last = game_state.progress_tracker.progress_history[-1]
         game_results['final_progress'] = last.get('metrics', {}).get('overall_progress', 0.0)
-        game_results['completed']      = game_results['final_progress'] >= 0.95
+    final_mism = views_mismatches(game_state.get_director_views(), recomputed)
+    game_results['final_views_mismatches'] = final_mism
+    game_results['final_views_match'] = final_mism == 0
+    game_results['final_progress_complete'] = game_results['final_progress'] >= 0.95
+    # 'completed' follows --completion, judged on the final board.
+    game_results['completed'] = (game_results['final_views_match'] if COMPLETION_RULE == "views"
+                                 else game_results['final_progress_complete'])
 
     game_results['progress_summary'] = game_state.get_progress_summary()
 
     print(f"\nGame done [{condition}, start={start_state}]: {game_results['turns_taken']} turns, "
           f"progress={game_results['final_progress']:.3f}, "
-          f"completed={game_results['completed']}")
+          f"views mismatched={game_results['final_views_mismatches']}, "
+          f"completed ({COMPLETION_RULE})={game_results['completed']}")
 
     return game_results, correctness, lastPartType
 
@@ -1842,16 +1891,16 @@ if __name__ == "__main__":
     load_dotenv()
 
     parser = argparse.ArgumentParser(description="CRAFT Runner")
-    parser.add_argument("--mode",           type=str, default="api",
+    parser.add_argument("--mode",           type=str, default="local",
                         choices=["api", "local"],
                         help="Director mode: 'api' for frontier models, 'local' for open-weight")
-    parser.add_argument("--director",       type=str, default="claude-haiku-5-5",
+    parser.add_argument("--director",       type=str, default=None,
                         help="Specific director model to run (api: model name, local: key from LOCAL_MODELS)")
-    parser.add_argument("--builder",        type=str, default="claude-haiku-5-5",
+    parser.add_argument("--builder",        type=str, default="gpt-4o-mini",
                         help="Builder model name")
     parser.add_argument("--builderPrompt",  type=str, default="Base",
                             help="Builder prompt add in name")
-    parser.add_argument("--dataset",        type=str, default="data/structures_dataset_20.json",
+    parser.add_argument("--dataset",        type=str, default="/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json",
                         help="Path to structures dataset JSON")
     parser.add_argument("--output",         type=str, default=None,
                         help="Output directory (default: auto-generated from builder model)")
@@ -1867,7 +1916,7 @@ if __name__ == "__main__":
                         help="Disable builder tool use (simulate_move)")
     parser.add_argument("--ref_fix",       action="store_true",
                         help="Give D2 and D3 their views in the order their prompts state")
-    parser.add_argument("--director_format", choices=["think", "message"], default="message",
+    parser.add_argument("--director_format", choices=["think", "message"], default="think",
                         help="Director reply format: 'think' (default; <think> + <message>, as in earlier runs) "
                              "or 'message' (a <message> block only; avoids <think>-triggered refusals).")
     parser.add_argument("--builder_max_consecutive_errors", type=int, default=3,
@@ -1898,6 +1947,11 @@ if __name__ == "__main__":
     parser.add_argument("--max_tokens",     type=int, default=None,
                         help="Override max output tokens for director (overrides per-model defaults)")
     # ── Utterance-selection conditions ────────────────────────
+    parser.add_argument("--completion",     choices=["views", "progress"], default="views",
+                        help="When a game is done. 'views' (default): every director's view of the board "
+                             "matches their target view, the hidden cells (1,1) "
+                             "and (2,1) don't count. 'progress': the old rule, overall_progress >= 0.95 "
+                             "against the full target. Both are logged either way.")
     parser.add_argument("--start_states",   type=str, default="empty",
                         help="Comma list of board start states, each run as its own pass: empty (default), "
                              "D1 (left wall prebuilt), D2 (back wall), D3 (right wall), or 'all'. "
@@ -1970,6 +2024,7 @@ if __name__ == "__main__":
     ORACLE_N      = args.oracle_n
     USE_TOOLS     = not args.no_tools
     REF_FIX       = args.ref_fix
+    COMPLETION_RULE = args.completion
     DIRECTOR_FORMAT = args.director_format
     # The Builder must be the version with provider routing (Claude / Ollama / OpenAI).
     import agents.builder_agent as _builder_module
