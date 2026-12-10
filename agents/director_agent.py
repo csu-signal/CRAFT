@@ -30,6 +30,27 @@ except ImportError:
 # FIXED (--ref_fix): D2's and D3's lists in the left-to-right order the prompt states, so the shared
 #   corners agree: (0,0) is D1's first and D2's first entry, (0,2) is D2's last and D3's first.
 BOTTOM_LAYER_EXAMPLE_ORIGINAL = '    GIVEN THE FOLLOWING VIEWS OF THE BOTTOM LAYER (row_0 in the JSON):\n        D1\'s row_0:[\n        {\n            "color": "yellow",\n            "size": 1\n        },\n        {\n            "color": "green",\n            "size": 1\n        },\n        {\n            "color": "orange",\n            "size": 1\n        }]\n        D2\'s row_0:[\n        {\n            "color": "blue",\n            "size": 1\n        },\n        {\n            "color": "yellow",\n            "size": 2\n        },\n        {\n            "color": "yellow",\n            "size": 2\n        }]\n        D3\'s row_0:[\n        {\n            "color": "green",\n            "size": 2\n        },\n        {\n            "color": "green",\n            "size": 2\n        },\n        {\n            "color": "blue",\n            "size": 1\n        }\n'
+_EXAMPLE_ROW0 = {   # the example's bottom layer, in each director's stated left-to-right order
+    "D1": [("yellow", 1), ("green", 1), ("orange", 1)],
+    "D2": [("yellow", 2), ("yellow", 2), ("blue", 1)],
+    "D3": [("blue", 1), ("green", 2), ("green", 2)],
+}
+
+
+def make_bottom_layer_example(flipped=()):
+    """The worked example with each flipped director's list mirrored.
+    flipped=() gives BOTTOM_LAYER_EXAMPLE_FIXED, ("D2", "D3") the ORIGINAL one."""
+    def cells(items):
+        return ",\n".join('        {\n            "color": "%s",\n            "size": %d\n        }' % c
+                           for c in items)
+    parts = []
+    for d in ("D1", "D2", "D3"):
+        items = _EXAMPLE_ROW0[d][::-1] if d in flipped else _EXAMPLE_ROW0[d]
+        parts.append(f"        {d}'s row_0:[\n{cells(items)}" + ("]" if d != "D3" else ""))
+    return ("    GIVEN THE FOLLOWING VIEWS OF THE BOTTOM LAYER (row_0 in the JSON):\n"
+            + "\n".join(parts) + "\n")
+
+
 BOTTOM_LAYER_EXAMPLE_FIXED = '    GIVEN THE FOLLOWING VIEWS OF THE BOTTOM LAYER (row_0 in the JSON):\n        D1\'s row_0:[\n        {\n            "color": "yellow",\n            "size": 1\n        },\n        {\n            "color": "green",\n            "size": 1\n        },\n        {\n            "color": "orange",\n            "size": 1\n        }]\n        D2\'s row_0:[\n        {\n            "color": "yellow",\n            "size": 2\n        },\n        {\n            "color": "yellow",\n            "size": 2\n        },\n        {\n            "color": "blue",\n            "size": 1\n        }]\n        D3\'s row_0:[\n        {\n            "color": "blue",\n            "size": 1\n        },\n        {\n            "color": "green",\n            "size": 2\n        },\n        {\n            "color": "green",\n            "size": 2\n        }\n'
 
 # Local models served by Ollama's OpenAI-compatible endpoint (e.g. qwen2.5:7b-instruct).
@@ -121,7 +142,7 @@ class DirectorAgent:
   
     def __init__(self, director_id, use_api=True, api_key=None, model_name="gpt-4o-mini", 
                  local_model=None, local_tokenizer=None, structure_index = None, run = None, max_tokens = 500,
-                 ref_fix=False, director_format="think"):
+                 ref_fix=False, director_format="think", flipped_directors=None):
         if director_format not in DIRECTOR_FORMATS:
             raise ValueError(f"director_format must be one of {DIRECTOR_FORMATS}, got {director_format!r}")
         self.director_format = director_format
@@ -137,6 +158,10 @@ class DirectorAgent:
         # True: D2/D3 target views arrive in the stated left-to-right order (run_craft.py --ref_fix);
         # False: original CRAFT behaviour (D2/D3 views reversed relative to the stated order)
         self.ref_fix = ref_fix
+        # Directors whose target views are mirrored (run_craft.py --flip_directors). Only the
+        # worked example in the prompt depends on it; None = the ref_fix default.
+        self.flipped_directors = (tuple(flipped_directors) if flipped_directors is not None
+                                  else (() if ref_fix else ("D2", "D3")))
         self.structure_index = structure_index
         self.run = run 
           # deterministic archetype: same structure+director+run → same archetype
@@ -240,7 +265,7 @@ class DirectorAgent:
     "D3": "From left to right, you see cells (0,2), (1,2), (2,2) across all layers."
 }
 
-        bottom_layer_example = BOTTOM_LAYER_EXAMPLE_FIXED if self.ref_fix else BOTTOM_LAYER_EXAMPLE_ORIGINAL
+        bottom_layer_example = make_bottom_layer_example(self.flipped_directors)
 
         prompt = f"""You are Director {self.director_id} ({self.director_id}) in a collaborative LEGO construction task.
     You are sitting around a physical board with a Builder and two other Directors.
