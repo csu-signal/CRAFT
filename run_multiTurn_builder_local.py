@@ -1159,7 +1159,7 @@ OPTIONAL_POLICY_MODULES = ("pipeline_cache", "craft_ingest")
 # before that import, so one config.py serves pooled/unpooled and any
 # FEATURE_MODE/FEATURE_TIER without hand edits. (USE_POOLED_HISTORY only takes
 # effect if config.py reads it from the environment; see the error below.)
-LAYOUT_ENV_KEYS = ("FEATURE_MODE","FEATURE_TIER","USE_POOLED_HISTORY","PLACE_FEATURES","KEPT_RECORD","KEPT_DROP","RUNAWAY_SLOTS","AGREE_FEATURES","ACTION_FEATURES")
+LAYOUT_ENV_KEYS = ("FEATURE_MODE","FEATURE_TIER","USE_POOLED_HISTORY","PLACE_FEATURES","KEPT_RECORD","KEPT_DROP","RUNAWAY_SLOTS","AGREE_FEATURES","ACTION_FEATURES","CORNER_FIRST")
 
 def find_policy_code_dir(policy_path: Path, given: Optional[Path]) -> Path:
     candidates = [given] if given else [policy_path.parent, policy_path.parent.parent, Path.cwd()]

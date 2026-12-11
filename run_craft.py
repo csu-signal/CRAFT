@@ -239,7 +239,8 @@ class PolicySelector:
             return None, None, None
         hist = {d: self.hist[d] + [self._pending[d]] for d in DIRECTOR_IDS}
         agree = getattr(self.scorer.features, "agree_slots", None)
-        if agree is not None and getattr(self.scorer.features.config, "AGREE_FEATURES", False):
+        if agree is not None and (getattr(self.scorer.features.config, "AGREE_FEATURES", False)
+            or getattr(self.scorer.features.config, "CORNER_FIRST", False)):
             agree.link_peers(hist)                 # agreement slots read the other directors' arms
         scores = self.scorer.score(hist)
         chosen, raw = self.scorer.choose(scores, speaking)
