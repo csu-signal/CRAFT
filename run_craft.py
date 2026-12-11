@@ -108,6 +108,66 @@ def views_mismatches(current_views, target_views):
     return view_distance(current_views, target_views)[0]
 
 
+# ─────────────────────────────────────────
+# FLIPPED DIRECTORS (--flip_directors)
+# ─────────────────────────────────────────
+# A flipped director is given its target view mirrored left-to-right: each
+# layer's list is reversed relative to the left-to-right order its prompt
+# states, while the current-board view stays in the stated order. Its
+# references to left and right then point at the wrong end of its wall, so
+# flipping chooses exactly where conflicts happen.
+#   --flip_directors none   -> nobody flipped (= the old --ref_fix)
+#   --flip_directors D2,D3  -> the original CRAFT behaviour (= no --ref_fix)
+#   --flip_directors D3     -> only D3 flipped, etc.
+FLIPPED_DIRECTORS = frozenset({"D2", "D3"})    # set in __main__
+
+
+def parse_flip_directors(text):
+    """'D2,D3' / 'd3' / 'none' / '' -> frozenset of director ids."""
+    if text is None:
+        return None
+    items = [t.strip().upper() for t in str(text).split(",") if t.strip()]
+    if not items or items == ["NONE"]:
+        return frozenset()
+    bad = [t for t in items if t not in DIRECTOR_IDS]
+    if bad:
+        raise ValueError(f"--flip_directors: unknown director(s) {bad}; use D1, D2, D3 or 'none'.")
+    return frozenset(items)
+
+
+def flip_tag(flipped):
+    """Folder tag: no flips keep '_reffix' and D2,D3 keep the old (untagged) names."""
+    if not flipped:
+        return "_reffix"
+    if set(flipped) == {"D2", "D3"}:
+        return ""
+    return "_flip-" + "".join(sorted(flipped))
+
+
+def flip_views(views, flipped):
+    """Views with each flipped director's layers reversed (left-to-right mirror)."""
+    return {d: ({row: items[::-1] for row, items in rows.items()} if d in flipped else rows)
+            for d, rows in views.items()}
+
+
+_FLIP_WARNED = []
+
+
+def director_flip_kwargs():
+    """DirectorAgent arguments for the flip setting. A director_agent.py with
+    `flipped_directors` builds the prompt's worked example to match any flip set;
+    an older one only knows ref_fix (example for none or for D2,D3)."""
+    params = inspect.signature(DirectorAgent.__init__).parameters
+    if "flipped_directors" in params:
+        return {"ref_fix": not FLIPPED_DIRECTORS, "flipped_directors": sorted(FLIPPED_DIRECTORS)}
+    if FLIPPED_DIRECTORS not in (frozenset(), frozenset({"D2", "D3"})) and not _FLIP_WARNED:
+        _FLIP_WARNED.append(True)
+        print("[flip] WARNING: agents/director_agent.py has no flipped_directors option, so the "
+              "worked example in the director prompt shows D2 and D3 flipped. Update director_agent.py "
+              "to match the example to --flip_directors.")
+    return {"ref_fix": not FLIPPED_DIRECTORS}
+
+
 def compare_views(label, a, b):
     if a == b:
         print(f"[OK] {label}: views match")
@@ -1045,11 +1105,9 @@ def run_craft_experiments(
                else "differ from get_director_views(structure, spans) -- stale dataset?")
         print(f"  [views] director_views stored for {sample['id']} {why}; using the recomputed views")
 
-    if REF_FIX:    # fixed: D2 and D3 get their views in the order their prompts state
-        stored_views = recomputed_views
-    else:           # original CRAFT behaviour: D2 and D3 rows reversed
-        stored_views = {d: ({row: items[::-1] for row, items in rows.items()} if d in ("D2", "D3") else rows)
-                        for d, rows in recomputed_views.items()}
+    # Flipped directors (--flip_directors) get their target view mirrored; the
+    # others get it in the left-to-right order their prompts state.
+    stored_views = flip_views(recomputed_views, FLIPPED_DIRECTORS)
 
     target_structures_list = [{
         'id'            : sample['id'],
@@ -1076,7 +1134,8 @@ def run_craft_experiments(
         'use_oracle'     : use_oracle,
         'num_oracle'     : num_oracle,
         'builder_tool_use': builder_tool_use,
-        'ref_fix'        : REF_FIX,
+        'ref_fix'        : not FLIPPED_DIRECTORS,       # True only when nobody is flipped
+        'flipped_directors': sorted(FLIPPED_DIRECTORS),
         'director_format': DIRECTOR_FORMAT,
         'builder_prompt' : BUILDER_PROMPT.value,
         'use_common_ground': use_common_ground,
@@ -1135,8 +1194,8 @@ def run_craft_experiments(
                     structure_index=structure_index,
                     run=run,      
                     max_tokens=max_tokens,
-                    ref_fix=REF_FIX,
                     director_format=DIRECTOR_FORMAT,
+                    **director_flip_kwargs(),
                 )
                 for did in ["D1", "D2", "D3"]
             }
@@ -1152,8 +1211,8 @@ def run_craft_experiments(
                 structure_index=structure_index,
                 run=run,
                 max_tokens=max_tokens,
-                ref_fix=REF_FIX,
                 director_format=DIRECTOR_FORMAT,
+                **director_flip_kwargs(),
             )
             for did in ["D1", "D2", "D3"]
         }
@@ -1318,11 +1377,8 @@ def run_single_game(
     game_state.current_structure = tmp
     game_state.current_spans = tmp_spans
 
-    if REF_FIX:
-        raw_views = recomputed
-    else:   # original mode: the target views were reversed for D2 and D3, so reverse these too
-        raw_views = {d: ({row: items[::-1] for row, items in rows.items()} if d in ("D2", "D3") else rows)
-                     for d, rows in recomputed.items()}
+    # The stored target views are mirrored for flipped directors, so mirror these too.
+    raw_views = flip_views(recomputed, FLIPPED_DIRECTORS)
     compare_views("TARGET VIEW CONSISTENCY BEFORE GAME STARTS", target_director_views, raw_views)
 
     # ── Start state: optionally prebuild one director's wall ──
@@ -1361,6 +1417,7 @@ def run_single_game(
         'stopping_reason'     : 'max_turns_reached',
         'partialCompletion'   : partComplete,
         'condition'           : condition,
+        'flipped_directors'   : sorted(FLIPPED_DIRECTORS),
         'start_state'         : start_state or "empty",
         'start_info'          : start_info,
         'start_structure'     : copy.deepcopy(game_state.current_structure),
@@ -1426,7 +1483,8 @@ def run_single_game(
             # Full board state for directors to reason with
             full_board_state = game_state.get_director_views()
 
-            mism, total = view_distance(full_board_state, target_director_views)
+            # Against the unmirrored targets, so flipped directors don't count as mismatches.
+            mism, total = view_distance(full_board_state, recomputed)
             print(f"  View mismatches vs target: {mism}/{total}")
 
             public_conversation = "\n".join(conversation_history)
@@ -1798,7 +1856,7 @@ def run_single_game(
 
             # ── Completion check ──────────────────────────────
             # Target views in the game state's own order (``recomputed``, built with
-            # the target spans), so --ref_fix doesn't affect the comparison.
+            # the target spans, never mirrored), so --flip_directors doesn't affect it.
             views_mism = views_mismatches(game_state.get_director_views(), recomputed)
             views_done = views_mism == 0
             progress_done = game_state.is_complete()
@@ -1916,7 +1974,12 @@ if __name__ == "__main__":
     parser.add_argument("--no_tools",       action="store_true",
                         help="Disable builder tool use (simulate_move)")
     parser.add_argument("--ref_fix",       action="store_true",
-                        help="Give D2 and D3 their views in the order their prompts state")
+                        help="Give D2 and D3 their views in the order their prompts state "
+                             "(same as --flip_directors none)")
+    parser.add_argument("--flip_directors", type=str, default=None,
+                        help="Directors whose target view is mirrored left-to-right, e.g. 'D3' or 'D1,D2', "
+                             "or 'none'. Default: from --ref_fix (none with it, D2,D3 without it, the "
+                             "original CRAFT behaviour). Overrides --ref_fix when given.")
     parser.add_argument("--director_format", choices=["think", "message"], default="think",
                         help="Director reply format: 'think' (default; <think> + <message>, as in earlier runs) "
                              "or 'message' (a <message> block only; avoids <think>-triggered refusals).")
@@ -2025,6 +2088,13 @@ if __name__ == "__main__":
     ORACLE_N      = args.oracle_n
     USE_TOOLS     = not args.no_tools
     REF_FIX       = args.ref_fix
+    _flip_arg = parse_flip_directors(args.flip_directors)
+    FLIPPED_DIRECTORS = (_flip_arg if _flip_arg is not None
+                         else (frozenset() if REF_FIX else frozenset({"D2", "D3"})))
+    if _flip_arg is not None and REF_FIX and _flip_arg:
+        print(f"[flip] --flip_directors {args.flip_directors} overrides --ref_fix")
+    print(f"[flip] flipped directors (target view mirrored): "
+          f"{', '.join(sorted(FLIPPED_DIRECTORS)) or 'none'}")
     COMPLETION_RULE = args.completion
     DIRECTOR_FORMAT = args.director_format
     # The Builder must be the version with provider routing (Claude / Ollama / OpenAI).
@@ -2036,7 +2106,7 @@ if __name__ == "__main__":
     oracle_tag = f"oracle{ORACLE_N}" if USE_ORACLE else "no_oracle"
     tools_tag  = "tools" if USE_TOOLS else "no_tools"
     run_tag    = f"run{RUN}"
-    fix_tag = "_reffix" if REF_FIX else ""
+    fix_tag = flip_tag(FLIPPED_DIRECTORS)       # _reffix (none), '' (D2,D3), _flip-D3 ...
     format_tag = "_dfmt-message" if DIRECTOR_FORMAT == "message" else ""   # 'think' keeps the old names
     print(args)
 
