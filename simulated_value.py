@@ -51,6 +51,11 @@ ap.add_argument("--live", default=None, help="games-viewer HTML/JSON of live gam
 ap.add_argument("--frame-check", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "frame_check.py"))
 ap.add_argument("--out", default="simulated_labels.csv")
 ap.add_argument("--reversed-dirs", default="D2,D3", help="directors whose target list was reversed (recordings and pre-fix live games)")
+ap.add_argument("--ignore-size", action="store_true",
+                help="judge blocks by colour only (recordings and games whose target views showed no large blocks)")
+ap.add_argument("--structures", default=None,
+                help="structures JSON with spans; adds v_exec_size and v_meant_size, the recordings' size rule "
+                     "(backlog item 8). Not for live games: use the default size-aware labels there")
 args = ap.parse_args()
 DIRS = ("D1", "D2", "D3")
 
@@ -62,6 +67,15 @@ sys.argv = _argv
 extract, STATED = FC["extract"], FC["STATED"]
 REV = {d.strip() for d in args.reversed_dirs.split(",") if d.strip()}
 MEANT = {d: (STATED[d][::-1] if d in REV else STATED[d]) for d in DIRS}
+if args.structures and args.ignore_size:
+    sys.exit("--structures (size-aware columns) and --ignore-size (colour only) exclude each other")
+PARTNER = {}                      # (structure_id, cell, layer) -> the other half of that large block
+if args.structures:
+    for s_ in json.load(open(args.structures)):
+        for L_, pairs in s_["spans"].items():
+            for a_, b_ in pairs:
+                PARTNER[(s_["id"], a_, int(L_))] = b_
+                PARTNER[(s_["id"], b_, int(L_))] = a_
 
 
 def load_games(path):
@@ -81,6 +95,11 @@ def primary_request(text, d):
     return None
 
 
+def same(a, b):
+    """block equality: colour only with --ignore-size, colour and size otherwise."""
+    return a[0] == b[0] if args.ignore_size else a == b
+
+
 def simulate(m, frame, board, target):
     """one-step value of executing request m located through frame."""
     cell = m.get("cell_abs") or frame[m["pos"]]
@@ -89,16 +108,16 @@ def simulate(m, frame, board, target):
     if m["intent"] == "remove":
         if not stack or L != len(stack) - 1 or stack[-1][0] != m["color"]:
             return 0, cell, L
-        correct_there = L < len(tgt) and tgt[L] == stack[-1]
+        correct_there = L < len(tgt) and same(tgt[L], stack[-1])
         return (-1 if correct_there else 1), cell, L
     if L != len(stack):
         return 0, cell, L                                         # not the next free layer: rejected
     want = tgt[L] if L < len(tgt) else None
-    ok = want is not None and want[0] == m["color"] and (m["size"] is None or want[1] == m["size"])
-    lower_ok = all(k < len(tgt) and stack[k] == tgt[k] for k in range(L))
+    ok = want is not None and want[0] == m["color"] and (args.ignore_size or m["size"] is None or want[1] == m["size"])
+    lower_ok = all(k < len(tgt) and same(stack[k], tgt[k]) for k in range(L))
     return (1 if ok and lower_ok else -1), cell, L
-    
-    
+
+
 def simulate_fixed(m, d, board, target):
     """v_meant_fixed (hand-off 3.2): the board -- placeability, the stack, the block on
     top -- at the STATED-frame cell, where the Builder puts or removes the block; the
@@ -107,6 +126,37 @@ def simulate_fixed(m, d, board, target):
         return simulate(m, STATED[d], board, target)[0]
     placed, meant = STATED[d][m["pos"]], MEANT[d][m["pos"]]
     return simulate(m, STATED[d], board, dict(target, **{placed: target.get(meant) or []}))[0]
+
+
+def block_ok(blk, want, sid, cell, layer, d):
+    """Recordings' size rule (item 8): the colour must match; the size must match too,
+    unless the target block is large with both halves on director d's wall, a block the
+    recorded directors were shown as small. An unstated size counts as small."""
+    if want is None or blk[0] != want[0]:
+        return False
+    if want[1] == "l" and PARTNER.get((sid, cell, layer)) in STATED[d]:
+        return True
+    return blk[1] == want[1]
+
+
+def simulate_size(m, d, board, target, sid, meant):
+    """v_exec_size (meant=False) / v_meant_size (meant=True): like v_exec / v_meant_fixed
+    -- the board at the STATED cell, the target at the stated or the MEANT cell -- with
+    blocks compared by block_ok."""
+    placed = m.get("cell_abs") or STATED[d][m["pos"]]
+    tcell = placed if (m.get("cell_abs") or not meant) else MEANT[d][m["pos"]]
+    L = m["layer"]
+    stack, tgt = board.get(placed, []), target.get(tcell) or []
+    if m["intent"] == "remove":
+        if not stack or L != len(stack) - 1 or stack[-1][0] != m["color"]:
+            return 0
+        return -1 if (L < len(tgt) and block_ok(stack[-1], tgt[L], sid, tcell, L, d)) else 1
+    if L != len(stack):
+        return 0
+    want = tgt[L] if L < len(tgt) else None
+    ok = block_ok(m["color"] + (m["size"] or "s"), want, sid, tcell, L, d)
+    lower_ok = all(k < len(tgt) and block_ok(stack[k], tgt[k], sid, tcell, k, d) for k in range(L))
+    return 1 if ok and lower_ok else -1
 
 
 def board_move(before, after):
@@ -139,16 +189,21 @@ for g in REC["games"]:
         for d in DIRS:
             text = ((t.get("messages") or {}).get(d) or {}).get("text") or ""
             m = primary_request(text, d) if text.strip() else None
-            v_exec = v_meant = v_fixed = None
+            v_exec = v_meant = v_fixed = v_exec_s = v_meant_s = None
             if m:
                 v_exec, cell, L = simulate(m, STATED[d], before, target)
                 v_meant = simulate(m, MEANT[d], before, target)[0] if not m.get("cell_abs") else v_exec
                 v_fixed = simulate_fixed(m, d, before, target)
+                if args.structures:
+                    v_exec_s = simulate_size(m, d, before, target, g["structure_id"], meant=False)
+                    v_meant_s = simulate_size(m, d, before, target, g["structure_id"], meant=True)
                 reqs[d] = (m, cell, L)
             labels_out.append({"model_label": g.get("model_label", ""), "structure_id": g["structure_id"],
                                "turn": t["turn"], "director": d, "intent": m["intent"] if m else "",
                                "v_exec": "" if v_exec is None else v_exec, "v_meant": "" if v_meant is None else v_meant,
-                               "v_meant_fixed": "" if v_fixed is None else v_fixed})
+                               "v_meant_fixed": "" if v_fixed is None else v_fixed,
+                               **({"v_exec_size": "" if v_exec_s is None else v_exec_s,
+                                   "v_meant_size": "" if v_meant_s is None else v_meant_s} if args.structures else {})})
         kind, moves = board_move(before, after)
         if kind in ("none", "complex"):
             cats[kind] += 1
@@ -183,12 +238,13 @@ for kind in ("place", "remove"):
         f"{d} {by_dir_follow[(kind, d, True)]}/{by_dir_follow[(kind, d, False)]}" for d in DIRS))
 
 print("\n" + "=" * 100 + "\nPART 2. SIMULATED VALUE-IF-FOLLOWED LABELS (recordings)\n" + "=" * 100)
-print(f"   {'':<4}{'messages':>10}{'labelled':>10}" + "".join(f"{f'{k}=+1/0/-1':>22}" for k in ("v_exec", "v_meant")))
+COLS = ("v_exec", "v_meant", "v_meant_fixed") + (("v_exec_size", "v_meant_size") if args.structures else ())
+print(f"   {'':<4}{'messages':>10}{'labelled':>10}" + "".join(f"{f'{k}=+1/0/-1':>22}" for k in COLS))
 for d in DIRS:
     L_ = [r for r in labels_out if r["director"] == d]
     lab = [r for r in L_ if r["v_exec"] != ""]
     dist = lambda k: "/".join(f"{100 * np.mean([r[k] == v for r in lab]):.0f}%" for v in (1, 0, -1)) if lab else "-"
-    print(f"   {d:<4}{len(L_):>10}{len(lab):>10}{dist('v_exec'):>22}{dist('v_meant'):>22}")
+    print(f"   {d:<4}{len(L_):>10}{len(lab):>10}" + "".join(f"{dist(k):>22}" for k in COLS))
 with open(args.out, "w", newline="") as fh:
     w = csv.DictWriter(fh, fieldnames=list(labels_out[0]))
     w.writeheader(); w.writerows(labels_out)
