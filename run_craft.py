@@ -1156,6 +1156,8 @@ def run_craft_experiments(
         'builder_path': getattr(LOCAL_BUILDER, 'path', None),          # --builder_path
         'builder_base': getattr(LOCAL_BUILDER, 'base', None),
         'builder_is_adapter': getattr(LOCAL_BUILDER, 'is_adapter', None),
+        'builder_local_dtype': getattr(LOCAL_BUILDER, 'dtype', None),
+        'builder_local_sampling': getattr(LOCAL_BUILDER, 'sample', None),
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
         'completion_rule': COMPLETION_RULE,
@@ -1972,6 +1974,12 @@ if __name__ == "__main__":
                              "base_model_name_or_path is wrong for this machine.")
     parser.add_argument("--builder_quantize", choices=["4bit", "8bit"], default=None,
                         help="(--builder_path) Load the Builder quantized with bitsandbytes.")
+    parser.add_argument("--builder_dtype", choices=["auto", "bfloat16", "float16", "float32"], default="auto",
+                        help="(--builder_path) Weights dtype. auto = bfloat16 if the GPU supports it, else "
+                             "float32 (float16 overflows for many bfloat16-trained models, e.g. Gemma).")
+    parser.add_argument("--builder_sample", action="store_true",
+                        help="(--builder_path) Sample at the Builder's requested temperature (0.1) instead "
+                             "of decoding greedily.")
     parser.add_argument("--builderPrompt",  type=str, default="Base",
                             help="Builder prompt add in name")
     parser.add_argument("--dataset",        type=str, default="/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json",
@@ -2103,7 +2111,8 @@ if __name__ == "__main__":
             raise SystemExit("--builder_path: the local Builder can't make tool calls; add --no_tools.")
         from local_builder_client import LocalChatClient
         LOCAL_BUILDER = LocalChatClient(args.builder_path, base_model=args.builder_base,
-                                        quantize=args.builder_quantize)
+                                        quantize=args.builder_quantize, dtype=args.builder_dtype,
+                                        sample=args.builder_sample)
         if args.builder == parser.get_default("builder"):     # --builder not given: name it after the folder
             args.builder = "local-" + Path(args.builder_path.rstrip("/")).name
     BUILDER_MODEL = args.builder

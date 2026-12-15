@@ -27,7 +27,7 @@ class _Completions:
 
 class LocalChatClient:
     def __init__(self, path, base_model=None, quantize=None, dtype="auto", device_map="auto",
-                 trust_remote_code=False):
+                 trust_remote_code=False, sample=False, check=True):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -50,11 +50,22 @@ class LocalChatClient:
                 BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16)
                 if quantize == "4bit" else BitsAndBytesConfig(load_in_8bit=True))
         else:
-            load_kwargs["torch_dtype"] = (getattr(torch, dtype) if dtype != "auto" else "auto")
+            # "auto": bfloat16 where the GPU supports it, else float32. Never float16 by
+            # default: models trained in bfloat16 (Gemma especially) overflow in float16,
+            # and the resulting inf/nan logits crash sampling with a CUDA device-side assert.
+            if dtype == "auto":
+                bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+                dtype = "bfloat16" if bf16_ok else "float32"
+            load_kwargs["torch_dtype"] = getattr(torch, dtype)
+        self.dtype = None if quantize in ("4bit", "8bit") else dtype
+        # The Builder's calls ask for temperature 0.1. By default the local model decodes
+        # greedily instead (nearly the same output, and no sampling step that a bad
+        # logit can crash); sample=True honours the requested temperature.
+        self.sample = sample
 
         print(f"[builder] loading local model from {base}"
               + (f" with adapter {path}" if is_adapter else "")
-              + (f" ({quantize})" if quantize else ""), flush=True)
+              + (f" ({quantize})" if quantize else f" ({dtype})"), flush=True)
         # The adapter folder usually carries the fine-tune's tokenizer / chat template.
         tok_src = path if (is_adapter and os.path.isfile(os.path.join(path, "tokenizer_config.json"))) else base
         self.tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=trust_remote_code)
@@ -69,6 +80,21 @@ class LocalChatClient:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.chat = SimpleNamespace(completions=_Completions(self))
+        if check:
+            self._check_logits()
+
+    def _check_logits(self):
+        """One forward pass before any game: stop now if the model produces inf/nan."""
+        ids = self._input_ids([{"role": "user", "content": "Place a small blue block in the corner."}])
+        ids = ids.to(self.model.device)
+        with self.torch.no_grad():
+            logits = self.model(ids).logits[0, -1].float()
+        if not self.torch.isfinite(logits).all():
+            raise SystemExit(
+                f"[builder] {self.path} produces inf/nan logits with dtype={self.dtype} "
+                f"(quantized={self.dtype is None}). Try --builder_dtype float32, or bfloat16 on a GPU "
+                f"that supports it; a CUDA error in the middle of a game would otherwise break the run.")
+        print("[builder] local model check passed (finite logits)", flush=True)
 
     # ── prompt ────────────────────────────────────────────────────────
     def _input_ids(self, messages):
@@ -92,8 +118,11 @@ class LocalChatClient:
             raise ValueError("Local Builder (--builder_path) can't make tool calls: run with --no_tools.")
         input_ids = self._input_ids(list(messages)).to(self.model.device)
         limit = int(max_tokens or 400)
-        gen = {"max_new_tokens": limit, "pad_token_id": self.tokenizer.pad_token_id}
-        if temperature and temperature > 0:
+        gen = {"max_new_tokens": limit, "pad_token_id": self.tokenizer.pad_token_id,
+               # Replace any inf/nan logits rather than letting sampling assert on the GPU,
+               # which leaves CUDA unusable for the rest of the process (policy included).
+               "remove_invalid_values": True}
+        if self.sample and temperature and temperature > 0:
             gen.update(do_sample=True, temperature=float(temperature))
         else:
             gen.update(do_sample=False)
