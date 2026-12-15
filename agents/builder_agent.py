@@ -157,9 +157,11 @@ def extract_move_line(text):
     return None
 
 
-def reject_reason(raw, move) -> str:
-    """Why a reply was rejected: empty | no_move_line | parse_error | other."""
+def reject_reason(raw, move, reasoning_chars=0) -> str:
+    """Why a reply was rejected: thinking_only | empty | no_move_line | parse_error | other."""
     text = str((move or {}).get("clarification", ""))
+    if not raw and reasoning_chars:
+        return "thinking_only"     # a thinking model put everything in its reasoning, no answer text
     if not raw or text.startswith(("No response from API", "Builder produced no final text",
                                    "Builder loop did not execute")):
         return "empty"
@@ -211,12 +213,20 @@ def builder_provider(model_name: str) -> str:
     return "openai"
 
 
+# BuilderAgent has prompt_addin, and its move calls use it.
+SUPPORTS_PROMPT_ADDIN = True
+
 class BuilderAgent:
     """Builder agent that uses API calls (OpenAI, Anthropic or Ollama)"""
     
-    def __init__(self, api_key=None, model_name="gpt-4o-mini", oracle_moves=None):
+    def __init__(self, api_key=None, model_name="gpt-4o-mini", oracle_moves=None, prompt_addin=BuilderType.Base):
         self.model_name = model_name
         self.oracle_moves = oracle_moves
+        # The pragmatic/literal prompt add-in (BuilderType) used whenever a prompt
+        # function isn't given one explicitly. Set it once, e.g.
+        # builder_agent.prompt_addin = BuilderType.Pragmatic1. Previously the move
+        # calls never passed an add-in, so the Builder always got BuilderType.Base.
+        self.prompt_addin = prompt_addin
         self.provider = builder_provider(model_name)
         self._drop_temperature = False
         # Parse-failure retries (run_craft.py sets this from --builder_parse_retries).
@@ -246,6 +256,11 @@ class BuilderAgent:
         else:
             self.client = OpenAI(api_key=api_key) if api_key else OpenAI()
         print(f"[builder] {model_name} via {self.provider}")
+        # Thinking control for Ollama models (run_craft.py --builder_reasoning_effort, or the
+        # BUILDER_REASONING_EFFORT environment variable): sent as reasoning_effort, which
+        # Ollama's OpenAI-compatible endpoint honours ("none" = no thinking). None = not sent.
+        self.reasoning_effort = os.environ.get("BUILDER_REASONING_EFFORT") or None
+        self.last_reasoning_chars = 0   # length of the last reply's separate reasoning text
 
     def _create(self, **kwargs):
         """
@@ -258,16 +273,34 @@ class BuilderAgent:
             kwargs.setdefault("max_tokens", 1024)
         if self._drop_temperature:
             kwargs.pop("temperature", None)
+        if self.reasoning_effort and self.provider == "ollama":
+            kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}),
+                                    "reasoning_effort": self.reasoning_effort}
         try:
-            return self.client.chat.completions.create(**kwargs)
+            resp = self.client.chat.completions.create(**kwargs)
         except BadRequestError as e:
             if "temperature" in kwargs and "temperature" in str(e).lower():
                 self._drop_temperature = True
                 print(f"[builder] {self.model_name} rejected temperature; "
                       f"using the model default from now on ({str(e)[:120]})")
                 kwargs.pop("temperature")
-                return self.client.chat.completions.create(**kwargs)
-            raise
+                resp = self.client.chat.completions.create(**kwargs)
+            else:
+                raise
+        self.last_reasoning_chars = self._reasoning_chars(resp)
+        return resp
+
+    @staticmethod
+    def _reasoning_chars(resp):
+        """Length of the separate reasoning text a thinking model returned (Ollama: 'reasoning')."""
+        try:
+            msg = resp.choices[0].message
+        except Exception:  # noqa: BLE001
+            return 0
+        extra = getattr(msg, "model_extra", None) or {}
+        text = (getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None)
+                or extra.get("reasoning") or extra.get("reasoning_content") or "")
+        return len(text) if isinstance(text, str) else 0
 
     def format_oracle_moves_for_prompt(self, moves):
         """
@@ -344,8 +377,10 @@ class BuilderAgent:
         return sections
 
     def create_builder_prompt(self, director_discussion, current_state, 
-                          available_blocks, oracle_moves=None, builderPromptAddin = BuilderType.Base):  
+                          available_blocks, oracle_moves=None, builderPromptAddin = None):  
         """Create builder prompt with confirmation system"""
+        if builderPromptAddin is None:   # not given: use the agent's add-in
+            builderPromptAddin = getattr(self, "prompt_addin", None) or BuilderType.Base
         
 
         block_reference = get_block_encoding_reference()
@@ -566,7 +601,7 @@ BEFORE PLACING: Think step by step to make sure that you have interpreted the in
 
     def create_builder_prompt_with_tools(self, director_discussion, current_state,
                                      available_blocks, max_simulations=3,
-                                     oracle_moves=None, builderPromptAddin = BuilderType.Base):  
+                                     oracle_moves=None, builderPromptAddin = None):  
         """
         Thin wrapper: keep the base prompt exactly as-is, and append only tool policy.
         (No restatement of schemas / long contracts.)
@@ -705,7 +740,7 @@ WORKFLOW:
         return f"{prompt}\n\n{note}" if note else prompt
 
     def get_builder_prompt(self, director_discussion, current_state, available_blocks,
-                       use_tools=False, max_simulations=3, oracle_moves=None, builderPromptAddin = BuilderType.Base):  # ← add
+                       use_tools=False, max_simulations=3, oracle_moves=None, builderPromptAddin = None):  # ← add
         if use_tools:
                 return self._with_note(self.create_builder_prompt_with_tools(
                     director_discussion, current_state, available_blocks,
@@ -730,7 +765,10 @@ WORKFLOW:
     def _record_rejection(self, attempt, raw, move, finish_reason):
         rec = {
             "attempt": attempt,
-            "reason": reject_reason(raw, move),
+            "reason": reject_reason(raw, move, self.last_reasoning_chars),
+            # Characters of separate reasoning text (thinking models); >0 with empty text
+            # means the thinking used the whole output budget.
+            "reasoning_chars": self.last_reasoning_chars,
             # True when the reply stopped at the output cap: a reply cut off
             # before its move line has nothing to parse.
             "hit_output_cap": finish_reason in ("length", "max_tokens"),
