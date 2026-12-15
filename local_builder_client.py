@@ -1,0 +1,115 @@
+"""Run the Builder from a model on disk (run_craft.py --builder_path).
+
+LocalChatClient loads a Hugging Face causal LM (or a PEFT/LoRA adapter on top of
+its base model) with transformers and answers `client.chat.completions.create(...)`
+like the OpenAI SDK does, so BuilderAgent, the token ledger and the parse retries
+work unchanged:
+
+    client = LocalChatClient("/data/models/qwen7b_dpo_r32_from_sft")
+    resp = client.chat.completions.create(model="x", messages=[...], max_tokens=400)
+    resp.choices[0].message.content, resp.choices[0].finish_reason, resp.usage.prompt_tokens
+
+Tool calls are not supported: run the Builder with --no_tools.
+"""
+import json
+import os
+import time
+from types import SimpleNamespace
+
+
+class _Completions:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def create(self, **kwargs):
+        return self._owner._create(**kwargs)
+
+
+class LocalChatClient:
+    def __init__(self, path, base_model=None, quantize=None, dtype="auto", device_map="auto",
+                 trust_remote_code=False):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        path = os.path.expanduser(path)
+        adapter_cfg = os.path.join(path, "adapter_config.json")
+        is_adapter = os.path.isfile(adapter_cfg)
+        if is_adapter:
+            with open(adapter_cfg) as f:
+                base = base_model or json.load(f).get("base_model_name_or_path")
+            if not base:
+                raise SystemExit(f"[builder] {path} is a PEFT adapter without base_model_name_or_path; "
+                                 f"pass --builder_base /path/to/base/model")
+        else:
+            base = path
+
+        load_kwargs = {"device_map": device_map, "trust_remote_code": trust_remote_code}
+        if quantize in ("4bit", "8bit"):
+            from transformers import BitsAndBytesConfig
+            load_kwargs["quantization_config"] = (
+                BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16)
+                if quantize == "4bit" else BitsAndBytesConfig(load_in_8bit=True))
+        else:
+            load_kwargs["torch_dtype"] = (getattr(torch, dtype) if dtype != "auto" else "auto")
+
+        print(f"[builder] loading local model from {base}"
+              + (f" with adapter {path}" if is_adapter else "")
+              + (f" ({quantize})" if quantize else ""), flush=True)
+        # The adapter folder usually carries the fine-tune's tokenizer / chat template.
+        tok_src = path if (is_adapter and os.path.isfile(os.path.join(path, "tokenizer_config.json"))) else base
+        self.tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=trust_remote_code)
+        model = AutoModelForCausalLM.from_pretrained(base, **load_kwargs)
+        if is_adapter:
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(model, path)
+        model.eval()
+        self.model = model
+        self.torch = torch
+        self.path, self.base, self.is_adapter = path, base, is_adapter
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.chat = SimpleNamespace(completions=_Completions(self))
+
+    # ── prompt ────────────────────────────────────────────────────────
+    def _input_ids(self, messages):
+        msgs = [{"role": m.get("role", "user"), "content": m.get("content") if isinstance(m.get("content"), str)
+                 else str(m.get("content"))} for m in messages if m.get("role") in ("system", "user", "assistant")]
+        try:
+            ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, return_tensors="pt")
+        except Exception:  # noqa: BLE001 - e.g. Gemma templates reject a system role
+            system = "\n\n".join(m["content"] for m in msgs if m["role"] == "system")
+            rest = [m for m in msgs if m["role"] != "system"]
+            if system and rest and rest[0]["role"] == "user":
+                rest[0] = {"role": "user", "content": system + "\n\n" + rest[0]["content"]}
+            ids = self.tokenizer.apply_chat_template(rest, add_generation_prompt=True, return_tensors="pt")
+        if isinstance(ids, dict) or hasattr(ids, "input_ids"):
+            ids = ids["input_ids"]
+        return ids
+
+    # ── one call ──────────────────────────────────────────────────────
+    def _create(self, model=None, messages=(), max_tokens=None, temperature=None, tools=None, **_ignored):
+        if tools:
+            raise ValueError("Local Builder (--builder_path) can't make tool calls: run with --no_tools.")
+        input_ids = self._input_ids(list(messages)).to(self.model.device)
+        limit = int(max_tokens or 400)
+        gen = {"max_new_tokens": limit, "pad_token_id": self.tokenizer.pad_token_id}
+        if temperature and temperature > 0:
+            gen.update(do_sample=True, temperature=float(temperature))
+        else:
+            gen.update(do_sample=False)
+        t0 = time.time()
+        with self.torch.no_grad():
+            out = self.model.generate(input_ids, attention_mask=self.torch.ones_like(input_ids), **gen)
+        new = out[0, input_ids.shape[1]:]
+        n_out = int(new.shape[0])
+        text = self.tokenizer.decode(new, skip_special_tokens=True).strip()
+        eos = self.tokenizer.eos_token_id
+        stopped = n_out < limit or (eos is not None and n_out and int(new[-1]) == eos)
+        n_in = int(input_ids.shape[1])
+        print(f"  [builder] local: {n_in} in / {n_out} out in {time.time() - t0:.1f}s", flush=True)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(index=0, finish_reason="stop" if stopped else "length",
+                                     message=SimpleNamespace(role="assistant", content=text, tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=n_in, completion_tokens=n_out, total_tokens=n_in + n_out),
+            model=model,
+        )

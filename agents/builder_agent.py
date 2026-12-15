@@ -219,7 +219,8 @@ SUPPORTS_PROMPT_ADDIN = True
 class BuilderAgent:
     """Builder agent that uses API calls (OpenAI, Anthropic or Ollama)"""
     
-    def __init__(self, api_key=None, model_name="gpt-4o-mini", oracle_moves=None, prompt_addin=BuilderType.Base):
+    def __init__(self, api_key=None, model_name="gpt-4o-mini", oracle_moves=None, prompt_addin=BuilderType.Base,
+                 client=None):
         self.model_name = model_name
         self.oracle_moves = oracle_moves
         # The pragmatic/literal prompt add-in (BuilderType) used whenever a prompt
@@ -227,7 +228,9 @@ class BuilderAgent:
         # builder_agent.prompt_addin = BuilderType.Pragmatic1. Previously the move
         # calls never passed an add-in, so the Builder always got BuilderType.Base.
         self.prompt_addin = prompt_addin
-        self.provider = builder_provider(model_name)
+        # client: a ready chat client (e.g. local_builder_client.LocalChatClient for a model
+        # loaded from disk). It is used as is, whatever the model name says.
+        self.provider = "local" if client is not None else builder_provider(model_name)
         self._drop_temperature = False
         # Parse-failure retries (run_craft.py sets this from --builder_parse_retries).
         self.max_parse_retries = 2
@@ -244,7 +247,9 @@ class BuilderAgent:
         # sets it per turn, e.g. the policy recommendation with --no_policy_filter;
         # None = prompt unchanged). Same position as the rollout harness's note.
         self.prompt_note = None
-        if self.provider == "anthropic":
+        if client is not None:
+            self.client = client
+        elif self.provider == "anthropic":
             # api_key from run_craft.py is the OpenAI key, so it is not used here.
             # Directors read CLAUDE_API_KEY; accept either name.
             key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY")

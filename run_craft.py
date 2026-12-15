@@ -121,6 +121,7 @@ def views_mismatches(current_views, target_views):
 #   --flip_directors D3     -> only D3 flipped, etc.
 FLIPPED_DIRECTORS = frozenset({"D2", "D3"})    # set in __main__
 BUILDER_REASONING_EFFORT = None                 # --builder_reasoning_effort, set in __main__
+LOCAL_BUILDER = None                            # --builder_path: LocalChatClient, loaded once in __main__
 
 
 def parse_flip_directors(text):
@@ -1152,6 +1153,9 @@ def run_craft_experiments(
         'builder_max_tokens': builder_max_tokens,       # None = provider default (see BuilderAgent)
         'builder_one_line_instruction': builder_one_line_instruction,
         'builder_reasoning_effort': BUILDER_REASONING_EFFORT,
+        'builder_path': getattr(LOCAL_BUILDER, 'path', None),          # --builder_path
+        'builder_base': getattr(LOCAL_BUILDER, 'base', None),
+        'builder_is_adapter': getattr(LOCAL_BUILDER, 'is_adapter', None),
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
         'completion_rule': COMPLETION_RULE,
@@ -1213,7 +1217,8 @@ def run_craft_experiments(
         }
 
 
-        builder_agent = BuilderAgent(api_key=api_key, model_name=builder_model_name)
+        builder_agent = BuilderAgent(api_key=api_key, model_name=builder_model_name,
+                                     **({"client": LOCAL_BUILDER} if LOCAL_BUILDER is not None else {}))
         builder_agent.max_parse_retries = builder_parse_retries
         builder_agent.one_line_instruction = builder_one_line_instruction
         if BUILDER_REASONING_EFFORT:
@@ -1811,9 +1816,13 @@ def run_single_game(
 
                 if success:
                     print(f"  Move OK. Progress: {progress_data['metrics']['overall_progress']:.3f}")
+                    # Say what actually happened: removals used to be reported as "Placed",
+                    # and a span_to was shown even for small blocks, which have none.
+                    verb = "Removed" if builder_move.get('action') == 'remove' else "Placed"
+                    is_large = str(builder_move.get('block', '')).endswith('l')
                     conversation_history.append(
-                        f"Builder: Placed {builder_move['block']} at {builder_move['position']}"
-                        + (f"↔{builder_move['span_to']}" if builder_move.get('span_to') else "")
+                        f"Builder: {verb} {builder_move['block']} at {builder_move['position']}"
+                        + (f"↔{builder_move['span_to']}" if is_large and builder_move.get('span_to') else "")
                         + f" layer {builder_move['layer']}. "
                         f"Current board: {json.dumps(game_state.current_structure)}"
                     )
@@ -1953,6 +1962,16 @@ if __name__ == "__main__":
                         help="Specific director model to run (api: model name, local: key from LOCAL_MODELS)")
     parser.add_argument("--builder",        type=str, default="gpt-4o-mini",
                         help="Builder model name")
+    parser.add_argument("--builder_path",   type=str, default=None,
+                        help="Load the Builder from this folder with transformers: a full model, or a "
+                             "PEFT/LoRA adapter (its base model is read from adapter_config.json). Needs "
+                             "--no_tools. --builder then only names it in folders and logs (default: the "
+                             "folder's name).")
+    parser.add_argument("--builder_base",   type=str, default=None,
+                        help="(--builder_path adapter) Base model folder or HF id, if adapter_config.json's "
+                             "base_model_name_or_path is wrong for this machine.")
+    parser.add_argument("--builder_quantize", choices=["4bit", "8bit"], default=None,
+                        help="(--builder_path) Load the Builder quantized with bitsandbytes.")
     parser.add_argument("--builderPrompt",  type=str, default="Base",
                             help="Builder prompt add in name")
     parser.add_argument("--dataset",        type=str, default="/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json",
@@ -2079,6 +2098,14 @@ if __name__ == "__main__":
 
     # ── Config ────────────────────────────────────────────────
     DIRECTOR_MODE = args.mode
+    if args.builder_path:
+        if not args.no_tools:
+            raise SystemExit("--builder_path: the local Builder can't make tool calls; add --no_tools.")
+        from local_builder_client import LocalChatClient
+        LOCAL_BUILDER = LocalChatClient(args.builder_path, base_model=args.builder_base,
+                                        quantize=args.builder_quantize)
+        if args.builder == parser.get_default("builder"):     # --builder not given: name it after the folder
+            args.builder = "local-" + Path(args.builder_path.rstrip("/")).name
     BUILDER_MODEL = args.builder
     BUILDER_PROMPT = BuilderType(args.builderPrompt)
     DATASET_PATH  = args.dataset
