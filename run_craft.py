@@ -1158,6 +1158,7 @@ def run_craft_experiments(
         'builder_is_adapter': getattr(LOCAL_BUILDER, 'is_adapter', None),
         'builder_local_dtype': getattr(LOCAL_BUILDER, 'dtype', None),
         'builder_local_sampling': getattr(LOCAL_BUILDER, 'sample', None),
+        'builder_local_attn': getattr(LOCAL_BUILDER, 'attn', None),
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
         'completion_rule': COMPLETION_RULE,
@@ -1977,6 +1978,9 @@ if __name__ == "__main__":
     parser.add_argument("--builder_dtype", choices=["auto", "bfloat16", "float16", "float32"], default="auto",
                         help="(--builder_path) Weights dtype. auto = bfloat16 if the GPU supports it, else "
                              "float32 (float16 overflows for many bfloat16-trained models, e.g. Gemma).")
+    parser.add_argument("--builder_attn", choices=["eager", "sdpa"], default=None,
+                        help="(--builder_path) Attention implementation. Default: transformers' choice. "
+                             "Use eager if the model produces inf/nan (common for Gemma).")
     parser.add_argument("--builder_sample", action="store_true",
                         help="(--builder_path) Sample at the Builder's requested temperature (0.1) instead "
                              "of decoding greedily.")
@@ -2112,7 +2116,7 @@ if __name__ == "__main__":
         from local_builder_client import LocalChatClient
         LOCAL_BUILDER = LocalChatClient(args.builder_path, base_model=args.builder_base,
                                         quantize=args.builder_quantize, dtype=args.builder_dtype,
-                                        sample=args.builder_sample)
+                                        sample=args.builder_sample, attn=args.builder_attn)
         if args.builder == parser.get_default("builder"):     # --builder not given: name it after the folder
             args.builder = "local-" + Path(args.builder_path.rstrip("/")).name
     BUILDER_MODEL = args.builder

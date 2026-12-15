@@ -27,7 +27,7 @@ class _Completions:
 
 class LocalChatClient:
     def __init__(self, path, base_model=None, quantize=None, dtype="auto", device_map="auto",
-                 trust_remote_code=False, sample=False, check=True):
+                 trust_remote_code=False, sample=False, check=True, attn=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -44,6 +44,11 @@ class LocalChatClient:
             base = path
 
         load_kwargs = {"device_map": device_map, "trust_remote_code": trust_remote_code}
+        # attn: "eager" / "sdpa" / None (transformers' default). Gemma models can produce
+        # nan with sdpa attention; eager is the implementation Google recommends for them.
+        if attn:
+            load_kwargs["attn_implementation"] = attn
+        self.attn = attn
         if quantize in ("4bit", "8bit"):
             from transformers import BitsAndBytesConfig
             load_kwargs["quantization_config"] = (
@@ -56,7 +61,7 @@ class LocalChatClient:
             if dtype == "auto":
                 bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
                 dtype = "bfloat16" if bf16_ok else "float32"
-            load_kwargs["torch_dtype"] = getattr(torch, dtype)
+            load_kwargs["dtype"] = getattr(torch, dtype)
         self.dtype = None if quantize in ("4bit", "8bit") else dtype
         # The Builder's calls ask for temperature 0.1. By default the local model decodes
         # greedily instead (nearly the same output, and no sampling step that a bad
@@ -65,7 +70,8 @@ class LocalChatClient:
 
         print(f"[builder] loading local model from {base}"
               + (f" with adapter {path}" if is_adapter else "")
-              + (f" ({quantize})" if quantize else f" ({dtype})"), flush=True)
+              + (f" ({quantize})" if quantize else f" ({dtype})")
+              + (f", attention={attn}" if attn else ""), flush=True)
         # The adapter folder usually carries the fine-tune's tokenizer / chat template.
         tok_src = path if (is_adapter and os.path.isfile(os.path.join(path, "tokenizer_config.json"))) else base
         self.tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=trust_remote_code)
@@ -92,8 +98,9 @@ class LocalChatClient:
         if not self.torch.isfinite(logits).all():
             raise SystemExit(
                 f"[builder] {self.path} produces inf/nan logits with dtype={self.dtype} "
-                f"(quantized={self.dtype is None}). Try --builder_dtype float32, or bfloat16 on a GPU "
-                f"that supports it; a CUDA error in the middle of a game would otherwise break the run.")
+                f"(quantized={self.dtype is None}, attention={self.attn or 'default'}). Try "
+                f"--builder_attn eager, then --builder_dtype float32; diagnose_local_builder.py tests "
+                f"the combinations. Stopping now: a CUDA error mid-game would break the run.")
         print("[builder] local model check passed (finite logits)", flush=True)
 
     # ── prompt ────────────────────────────────────────────────────────
