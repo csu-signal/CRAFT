@@ -120,6 +120,7 @@ def views_mismatches(current_views, target_views):
 #   --flip_directors D2,D3  -> the original CRAFT behaviour (= no --ref_fix)
 #   --flip_directors D3     -> only D3 flipped, etc.
 FLIPPED_DIRECTORS = frozenset({"D2", "D3"})    # set in __main__
+BUILDER_REASONING_EFFORT = None                 # --builder_reasoning_effort, set in __main__
 
 
 def parse_flip_directors(text):
@@ -286,23 +287,17 @@ class PolicySelector:
         self.hist = {d: [] for d in DIRECTOR_IDS}
         self._pending = None
 
-    def score_turn(self, turn_number, board_before, messages: Dict[str, str], speaking: List[str],
-                   spans_before=None):
+    def score_turn(self, turn_number, board_before, messages: Dict[str, str], speaking: List[str]):
         before = copy.deepcopy(board_before)
         self._pending = {
             d: self.scorer.make_arm(d, messages.get(d, ""), turn_number, self.structure_id,
                                     self.combo, before, before, tag=0,
-                                    sat=self.sat_fn(d, before), spans=spans_before)
+                                    sat=self.sat_fn(d, before))
             for d in DIRECTOR_IDS
         }
         if not speaking:
             return None, None, None
-        hist = {d: self.hist[d] + [self._pending[d]] for d in DIRECTOR_IDS}
-        agree = getattr(self.scorer.features, "agree_slots", None)
-        if agree is not None and (getattr(self.scorer.features.config, "AGREE_FEATURES", False)
-            or getattr(self.scorer.features.config, "CORNER_FIRST", False)):
-            agree.link_peers(hist)                 # agreement slots read the other directors' arms
-        scores = self.scorer.score(hist)
+        scores = self.scorer.score({d: self.hist[d] + [self._pending[d]] for d in DIRECTOR_IDS})
         chosen, raw = self.scorer.choose(scores, speaking)
         return chosen, raw, scores
 
@@ -317,7 +312,6 @@ class PolicySelector:
             arm.constraint = Belief(0 if followed is None else (1 if d == followed else -1))
             arm.structureAfter = copy.deepcopy(board_after)
             arm.moveFailed = "True" if move_failed else ""
-            arm.heardAlone = followed == d                 # item 10: followed alone this turn
             self.hist[d].append(arm)
         self._pending = None
 
@@ -1157,6 +1151,7 @@ def run_craft_experiments(
         'builder_max_consecutive_errors': builder_max_consecutive_errors,
         'builder_max_tokens': builder_max_tokens,       # None = provider default (see BuilderAgent)
         'builder_one_line_instruction': builder_one_line_instruction,
+        'builder_reasoning_effort': BUILDER_REASONING_EFFORT,
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
         'completion_rule': COMPLETION_RULE,
@@ -1221,6 +1216,8 @@ def run_craft_experiments(
         builder_agent = BuilderAgent(api_key=api_key, model_name=builder_model_name)
         builder_agent.max_parse_retries = builder_parse_retries
         builder_agent.one_line_instruction = builder_one_line_instruction
+        if BUILDER_REASONING_EFFORT:
+            builder_agent.reasoning_effort = BUILDER_REASONING_EFFORT
         if builder_max_tokens:
             builder_agent.max_output_tokens = builder_max_tokens
         all_results['experiment_info']['builder_max_tokens_used'] = builder_agent.max_output_tokens
@@ -1576,8 +1573,7 @@ def run_single_game(
             policy_choice = None
             if policy_selector is not None:
                 chosen, raw, scores = policy_selector.score_turn(
-                    turn + 1, turn_data['structure_before'], messages, speaking,
-                    spans_before=turn_data['spans_before'])
+                    turn + 1, turn_data['structure_before'], messages, speaking)
                 if chosen is not None:
                     policy_choice = chosen
                     selection['policy'] = {
@@ -2000,6 +1996,10 @@ if __name__ == "__main__":
                              "is simulated. Off by default.")
     parser.add_argument("--prompt_cache_ttl", choices=["5m", "1h"], default="5m",
                         help="(--prompt_cache) Cache lifetime: 5m (writes 1.25x input price) or 1h (2x).")
+    parser.add_argument("--builder_reasoning_effort", choices=["none", "low", "medium", "high"], default=None,
+                        help="Ollama Builders only: thinking level sent as reasoning_effort. 'none' turns "
+                             "thinking off for thinking models (e.g. gemma4), whose thinking otherwise fills "
+                             "the output cap and leaves an empty reply. Default: not sent.")
     parser.add_argument("--builder_no_one_line_instruction", action="store_true",
                         help="Leave 'Output EXACTLY ONE line...' out of the Builder's system prompt "
                              "(the old full-game prompt). By default it is included, as in the rollout harness.")
@@ -2096,6 +2096,7 @@ if __name__ == "__main__":
     print(f"[flip] flipped directors (target view mirrored): "
           f"{', '.join(sorted(FLIPPED_DIRECTORS)) or 'none'}")
     COMPLETION_RULE = args.completion
+    BUILDER_REASONING_EFFORT = args.builder_reasoning_effort
     DIRECTOR_FORMAT = args.director_format
     # The Builder must be the version with provider routing (Claude / Ollama / OpenAI).
     import agents.builder_agent as _builder_module
