@@ -1,0 +1,296 @@
+{
+  "note": "source=api: counts reported by the provider; source=estimate: the local estimator's raw counts, with *_corrected scaled by token_estimator.CORRECTION; source=local_tokenizer: counted with the local director's tokenizer.",
+  "run_id": "20261215-101236-4232",
+  "call_logs": [
+    "craft_results_weakerBuilder/cond-baseline/claude-haiku-5-5_gpt-4o-mini/token_calls_20261215-101236-4232.jsonl",
+    "craft_results_weakerBuilder/cond-policy-policy_seed77_b0.9_kl0.1_closs0.01_tloss10.0_nosamp_hpt0.4_align2_cp_net_simrew_rawtext_place_keptwrong_dropremotremunremse_rw_live5_agree2_span_ledger_cs1234_ce5_neg0_all/claude-haiku-5-5_gpt-4o-mini/token_calls_20261215-101236-4232.jsonl",
+    "craft_results_weakerBuilder/cond-random-rseed0/claude-haiku-5-5_gpt-4o-mini/token_calls_20261215-101236-4232.jsonl"
+  ],
+  "by_condition_role": {
+    "baseline | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1229916,
+      "output_tokens": 472339,
+      "cache_read_input_tokens": 1167554,
+      "cache_creation_input_tokens": 28713,
+      "input_tokens_total": 2426183
+    },
+    "baseline | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 341751,
+      "output_tokens": 4260,
+      "cache_read_input_tokens": 71680,
+      "thinking_tokens": 0,
+      "input_tokens_total": 413431
+    },
+    "policy | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1208248,
+      "output_tokens": 469338,
+      "cache_read_input_tokens": 1157822,
+      "cache_creation_input_tokens": 38298,
+      "input_tokens_total": 2404368
+    },
+    "policy | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335174,
+      "output_tokens": 4079,
+      "cache_read_input_tokens": 60416,
+      "thinking_tokens": 0,
+      "input_tokens_total": 395590
+    },
+    "random | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1213476,
+      "output_tokens": 484557,
+      "cache_read_input_tokens": 1164181,
+      "cache_creation_input_tokens": 31907,
+      "input_tokens_total": 2409564
+    },
+    "random | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335732,
+      "output_tokens": 4333,
+      "cache_read_input_tokens": 61440,
+      "thinking_tokens": 0,
+      "input_tokens_total": 397172
+    }
+  },
+  "by_start_state_condition_role": {
+    "empty | baseline | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1229916,
+      "output_tokens": 472339,
+      "cache_read_input_tokens": 1167554,
+      "cache_creation_input_tokens": 28713,
+      "input_tokens_total": 2426183
+    },
+    "empty | baseline | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 341751,
+      "output_tokens": 4260,
+      "cache_read_input_tokens": 71680,
+      "thinking_tokens": 0,
+      "input_tokens_total": 413431
+    },
+    "empty | policy | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1208248,
+      "output_tokens": 469338,
+      "cache_read_input_tokens": 1157822,
+      "cache_creation_input_tokens": 38298,
+      "input_tokens_total": 2404368
+    },
+    "empty | policy | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335174,
+      "output_tokens": 4079,
+      "cache_read_input_tokens": 60416,
+      "thinking_tokens": 0,
+      "input_tokens_total": 395590
+    },
+    "empty | random | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1213476,
+      "output_tokens": 484557,
+      "cache_read_input_tokens": 1164181,
+      "cache_creation_input_tokens": 31907,
+      "input_tokens_total": 2409564
+    },
+    "empty | random | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335732,
+      "output_tokens": 4333,
+      "cache_read_input_tokens": 61440,
+      "thinking_tokens": 0,
+      "input_tokens_total": 397172
+    }
+  },
+  "sample": {
+    "director_models": [
+      "claude-haiku-5-5"
+    ],
+    "builder": "gpt-4o-mini",
+    "conditions": [
+      "baseline",
+      "policy",
+      "random"
+    ],
+    "start_states": [
+      "empty"
+    ],
+    "structures": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "max_turns": 25,
+    "token_estimate": false
+  },
+  "totals": {
+    "calls": 1500,
+    "errors": 0,
+    "calls_without_usage": 0,
+    "refusals": 0,
+    "input_tokens": 4664297,
+    "output_tokens": 1438906,
+    "cache_read_input_tokens": 3683093,
+    "cache_creation_input_tokens": 98918,
+    "input_tokens_total": 8446308,
+    "thinking_tokens": 0
+  },
+  "by_role": {
+    "director": {
+      "calls": 1125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 3651640,
+      "output_tokens": 1426234,
+      "cache_read_input_tokens": 3489557,
+      "cache_creation_input_tokens": 98918,
+      "input_tokens_total": 7240115
+    },
+    "builder": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1012657,
+      "output_tokens": 12672,
+      "cache_read_input_tokens": 193536,
+      "thinking_tokens": 0,
+      "input_tokens_total": 1206193
+    }
+  },
+  "by_director_model_condition_role": {
+    "claude-haiku-5-5 | baseline | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1229916,
+      "output_tokens": 472339,
+      "cache_read_input_tokens": 1167554,
+      "cache_creation_input_tokens": 28713,
+      "input_tokens_total": 2426183
+    },
+    "claude-haiku-5-5 | baseline | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 341751,
+      "output_tokens": 4260,
+      "cache_read_input_tokens": 71680,
+      "thinking_tokens": 0,
+      "input_tokens_total": 413431
+    },
+    "claude-haiku-5-5 | policy | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1208248,
+      "output_tokens": 469338,
+      "cache_read_input_tokens": 1157822,
+      "cache_creation_input_tokens": 38298,
+      "input_tokens_total": 2404368
+    },
+    "claude-haiku-5-5 | policy | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335174,
+      "output_tokens": 4079,
+      "cache_read_input_tokens": 60416,
+      "thinking_tokens": 0,
+      "input_tokens_total": 395590
+    },
+    "claude-haiku-5-5 | random | director": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1213476,
+      "output_tokens": 484557,
+      "cache_read_input_tokens": 1164181,
+      "cache_creation_input_tokens": 31907,
+      "input_tokens_total": 2409564
+    },
+    "claude-haiku-5-5 | random | builder": {
+      "calls": 125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 335732,
+      "output_tokens": 4333,
+      "cache_read_input_tokens": 61440,
+      "thinking_tokens": 0,
+      "input_tokens_total": 397172
+    }
+  },
+  "by_role_model_source": {
+    "director | claude-haiku-5-5 | api": {
+      "calls": 1125,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 3651640,
+      "output_tokens": 1426234,
+      "cache_read_input_tokens": 3489557,
+      "cache_creation_input_tokens": 98918,
+      "input_tokens_total": 7240115
+    },
+    "builder | gpt-4o-mini | api": {
+      "calls": 375,
+      "errors": 0,
+      "calls_without_usage": 0,
+      "refusals": 0,
+      "input_tokens": 1012657,
+      "output_tokens": 12672,
+      "cache_read_input_tokens": 193536,
+      "thinking_tokens": 0,
+      "input_tokens_total": 1206193
+    }
+  }
+}
