@@ -196,6 +196,7 @@ def chair_history_only_directors(conversation_history: list[str], max_chars=2000
 #   baseline -- every speaking director (what the original game gives the Builder)
 #   policy   -- the policy's pick (only if a policy is loaded)
 #   random   -- a uniform draw from the speaking directors
+#   opencells -- the speaking director whose wall has the most cells still to fill
 # The game's --conditions value decides which one the Builder actually hears;
 # all three are logged in turn_data['utterance_selection'] regardless.
 #
@@ -203,9 +204,10 @@ def chair_history_only_directors(conversation_history: list[str], max_chars=2000
 # director's message. Only the Builder's input is restricted.
 
 DIRECTOR_IDS = ("D1", "D2", "D3")
-CONDITIONS = ("baseline", "policy", "random")
-# Older name for 'baseline', still accepted on the command line.
-CONDITION_ALIASES = {"all": "baseline"}
+CONDITIONS = ("baseline", "policy", "random", "opencells")
+# Older name for 'baseline', still accepted on the command line, plus spellings of opencells.
+CONDITION_ALIASES = {"all": "baseline", "open_cells": "opencells", "open-cells": "opencells",
+                     "most_open": "opencells"}
 SILENT_MESSAGES = {"", "no message provided", "none", "null", "n/a"}
 
 
@@ -234,6 +236,43 @@ def unusable_reason(resp) -> Optional[str]:
     if len(text) <= 5:
         return "too_short"
     return None
+
+
+# ─────────────────────────────────────────
+# OPEN-CELLS SELECTION (condition 'opencells')
+# ─────────────────────────────────────────
+# Picks the speaking director whose wall has the most OPEN cells: cells (one per
+# layer per position in that director's view) where the target has a block but
+# the board has none yet, i.e. the most building left on that side. Counted from
+# the board before this turn's move and the true (unmirrored) target views.
+# Ties: more mismatched cells overall (open + wrong colour/size), then a seeded
+# random draw among the tied directors.
+
+def view_open_cells(current_views, target_views):
+    """{director: {'open': n, 'mismatched': n}} over the 9 cells of each director's view."""
+    out = {}
+    for d in DIRECTOR_IDS:
+        open_n = mism_n = 0
+        for row in ("row_0", "row_1", "row_2"):
+            for cur, tgt in zip(current_views[d][row], target_views[d][row]):
+                if tgt["color"] != "none" and cur["color"] == "none":
+                    open_n += 1
+                if view_cell(cur) != view_cell(tgt):
+                    mism_n += 1
+        out[d] = {"open": open_n, "mismatched": mism_n}
+    return out
+
+
+def open_cells_pick(counts, pool, seed, *identity):
+    """(choice, tied) from `pool`: most open cells, then most mismatched, then a seeded draw."""
+    if not pool:
+        return None, []
+    key = lambda d: (counts[d]["open"], counts[d]["mismatched"])
+    best = max(key(d) for d in pool)
+    tied = sorted(d for d in pool if key(d) == best)
+    if len(tied) == 1:
+        return tied[0], tied
+    return random_pick(seed, "opencells", *identity, pool=tied), tied
 
 
 def random_pick(seed, *identity, pool: List[str]) -> Optional[str]:
@@ -900,6 +939,8 @@ def condition_tag(condition, policy_path=None, random_seed=0, policy_filter=True
         return f"cond-policy-{Path(policy_path).stem}{rec}"
     if condition == "random":
         return f"cond-random-rseed{random_seed}{rec}"
+    if condition == "opencells":
+        return f"cond-opencells{rec}"
     return "cond-baseline"
 
 
@@ -1452,6 +1493,9 @@ def run_single_game(
         'policy_picks': {d: 0 for d in DIRECTOR_IDS},
         'random_picks': {d: 0 for d in DIRECTOR_IDS},
         'policy_equals_random': 0,
+        'opencells_picks': {d: 0 for d in DIRECTOR_IDS},
+        'opencells_ties_broken_randomly': 0,
+        'policy_equals_opencells': 0,
         'policy_argmax_was_silent': 0,
         'builder_heard_single_director': 0,
         'no_director_spoke': 0,
@@ -1576,6 +1620,7 @@ def run_single_game(
                              'utterance': director_discussion_full},
                 'policy': None,
                 'random': None,
+                'opencells': None,
             }
 
             policy_choice = None
@@ -1609,12 +1654,31 @@ def run_single_game(
             if policy_choice is not None and random_choice is not None:
                 selection_counts['policy_equals_random'] += int(policy_choice == random_choice)
 
+            # Open-cells pick (logged every turn; drives the Builder in the 'opencells' condition).
+            oc_counts = view_open_cells(full_board_state, recomputed)
+            opencells_choice, oc_tied = open_cells_pick(oc_counts, speaking, random_seed,
+                                                        structure_data['id'], run, turn + 1)
+            if opencells_choice is not None:
+                selection['opencells'] = {
+                    'method': 'opencells', 'choice': opencells_choice, 'counts': oc_counts,
+                    'tied': oc_tied, 'tie_broken_randomly': len(oc_tied) > 1,
+                    'utterance': f"{opencells_choice}: {messages[opencells_choice]}",
+                }
+                selection_counts['opencells_picks'][opencells_choice] += 1
+                selection_counts['opencells_ties_broken_randomly'] += int(len(oc_tied) > 1)
+                if policy_choice is not None:
+                    selection_counts['policy_equals_opencells'] += int(policy_choice == opencells_choice)
+                print("  [OPENCELLS] open " + " ".join(f"{d}={oc_counts[d]['open']}" for d in DIRECTOR_IDS)
+                      + f" -> {opencells_choice}" + (f" (tie {oc_tied}, seeded draw)" if len(oc_tied) > 1 else ""))
+
             # What the Builder actually hears this turn.
             chosen = None
             if condition == "policy" and policy_choice is not None:
                 chosen, used_method = policy_choice, 'policy'
             elif condition == "random" and random_choice is not None:
                 chosen, used_method = random_choice, 'random'
+            elif condition == "opencells" and opencells_choice is not None:
+                chosen, used_method = opencells_choice, 'opencells'
             else:
                 used_method = 'baseline'   # 'baseline', or no director spoke (nothing to select from)
             builder_note = None
@@ -1747,6 +1811,7 @@ def run_single_game(
             cValues['Builder Heard'] = ",".join(builder_heard)
             cValues['Policy Choice'] = policy_choice if policy_choice else "N/A"
             cValues['Random Choice'] = random_choice if random_choice else "N/A"
+            cValues['Open Cells Choice'] = opencells_choice if opencells_choice else "N/A"
             cValues['Builder Attempts'] = attempts
             cValues['Parse Failed'] = parse_failed
             cValues['Rejected Reasons'] = ",".join(
@@ -2055,8 +2120,9 @@ if __name__ == "__main__":
                         help="Comma-separated conditions, each run as its own full game per structure: "
                              "'baseline' (Builder hears every director, the original game), 'policy' "
                              "(Builder hears only the policy's pick), 'random' (Builder hears one random "
-                             "director). E.g. 'baseline,policy,random'. 'all' is accepted as an old name "
-                             "for 'baseline'. Default: baseline")
+                             "director), 'opencells' (Builder hears the director whose wall has the most "
+                             "cells still to fill). E.g. 'baseline,policy,random,opencells'. 'all' is "
+                             "accepted as an old name for 'baseline'. Default: baseline")
     parser.add_argument("--policy_path",    type=str, default=None,
                         help="Trained index policy (.pt). Required for the 'policy' condition; if given, "
                              "the policy's pick is also logged (not used) in the other conditions.")
