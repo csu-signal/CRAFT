@@ -64,7 +64,6 @@ import csv
 import json
 import os
 import sys
-from datetime import datetime
 
 DIRECTOR_COORDS = {
     "D1": ["(0,0)", "(1,0)", "(2,0)"],
@@ -390,7 +389,6 @@ def main():
     first = os.path.abspath(args.paths[0].rstrip("/"))
     first_dir = first if os.path.isdir(first) else os.path.dirname(first)
     out_root = os.path.abspath(args.out) if args.out else None
-    stamp = datetime.now().isoformat(timespec="seconds")
 
     rows, n_files, n_games, skipped = [], 0, 0, 0
     for path, root in find_json(args.paths, skip_dir=out_root):
@@ -410,7 +408,7 @@ def main():
                 rows.append(summary_row(os.path.relpath(path, first_dir), info, g))
         info["rescore"] = {
             "standard": "views", "script": "rescore_views.py", "script_version": SCRIPT_VERSION,
-            "rescored_at": stamp, "source_file": os.path.abspath(path),
+            "source_file": os.path.abspath(path),
             "note": "game['rescored'] / turn['rescored']: scores against the director views and the 7 "
                     "visible cells; the tracker's full-target metrics are unchanged.",
         }
