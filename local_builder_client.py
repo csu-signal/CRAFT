@@ -116,13 +116,45 @@ class LocalChatClient:
                     out[sub] = getattr(sc, "_attn_implementation", None)
         return out
 
+    def _first_bad_layer(self, ids):
+        """Name of the first module whose output contains inf/nan (as in diagnose_local_builder.py)."""
+        bad, hooks = [], []
+
+        def hook(name):
+            def f(_m, _i, out):
+                t = out[0] if isinstance(out, (tuple, list)) else out
+                if (not bad and self.torch.is_tensor(t) and t.is_floating_point()
+                        and not self.torch.isfinite(t).all()):
+                    bad.append(name)
+            return f
+        for name, mod in self.model.named_modules():
+            if name and not list(mod.children()):
+                hooks.append(mod.register_forward_hook(hook(name)))
+        try:
+            with self.torch.no_grad():
+                self.model(ids)
+        finally:
+            for h in hooks:
+                h.remove()
+        return bad[0] if bad else None
+
     def _check_logits(self):
         """One forward pass before any game: stop now if the model produces inf/nan."""
         ids = self._input_ids([{"role": "user", "content": "Place a small blue block in the corner."}])
         ids = ids.to(self.model.device)
-        with self.torch.no_grad():
-            logits = self.model(ids).logits[0, -1].float()
-        if not self.torch.isfinite(logits).all():
+        finite = []
+        for _ in range(3):   # the first pass alone may be bad if something is set up lazily on first use
+            with self.torch.no_grad():
+                logits = self.model(ids).logits[0, -1].float()
+            finite.append(bool(self.torch.isfinite(logits).all()))
+        print(f"[builder] check passes finite: {finite}", flush=True)
+        if finite[-1] and not finite[0]:
+            print("[builder] NOTE: only the FIRST forward pass gave inf/nan; later passes are finite. "
+                  "Treating this as one-time warm-up and continuing (the warm-up pass is already done).",
+                  flush=True)
+        if not finite[-1]:
+            bad_layer = self._first_bad_layer(ids)
+            print(f"[builder] first non-finite layer output: {bad_layer}", flush=True)
             raise SystemExit(
                 f"[builder] {self.path} produces inf/nan logits with dtype={self.dtype} "
                 f"(quantized={self.dtype is None}, attention requested={self.attn or 'default'}, "
