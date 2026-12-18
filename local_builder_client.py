@@ -79,6 +79,20 @@ class LocalChatClient:
         if is_adapter:
             from peft import PeftModel
             model = PeftModel.from_pretrained(model, path)
+        if attn:
+            # Also switch after loading, as diagnose_local_builder.py does: for multimodal
+            # models (e.g. Gemma4UnifiedForConditionalGeneration) the load-time setting may
+            # not reach the language model's sub-config, leaving it on sdpa.
+            target = getattr(model, "base_model", model) if is_adapter else model
+            for m in (target, getattr(target, "model", None)):
+                if m is not None and hasattr(m, "set_attn_implementation"):
+                    try:
+                        m.set_attn_implementation(attn)
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[builder] set_attn_implementation({attn!r}) failed: {e}")
+        self.attn_effective = self._attn_in_use(model)
+        print(f"[builder] attention in use: {self.attn_effective}", flush=True)
         model.eval()
         self.model = model
         self.torch = torch
@@ -89,6 +103,19 @@ class LocalChatClient:
         if check:
             self._check_logits()
 
+    @staticmethod
+    def _attn_in_use(model):
+        """The attention implementation each (sub-)config reports, e.g. {'model': 'eager', 'text_config': 'eager'}."""
+        cfg = getattr(model, "config", None)
+        out = {}
+        if cfg is not None:
+            out["model"] = getattr(cfg, "_attn_implementation", None)
+            for sub in ("text_config", "language_config"):
+                sc = getattr(cfg, sub, None)
+                if sc is not None:
+                    out[sub] = getattr(sc, "_attn_implementation", None)
+        return out
+
     def _check_logits(self):
         """One forward pass before any game: stop now if the model produces inf/nan."""
         ids = self._input_ids([{"role": "user", "content": "Place a small blue block in the corner."}])
@@ -98,9 +125,11 @@ class LocalChatClient:
         if not self.torch.isfinite(logits).all():
             raise SystemExit(
                 f"[builder] {self.path} produces inf/nan logits with dtype={self.dtype} "
-                f"(quantized={self.dtype is None}, attention={self.attn or 'default'}). Try "
-                f"--builder_attn eager, then --builder_dtype float32; diagnose_local_builder.py tests "
-                f"the combinations. Stopping now: a CUDA error mid-game would break the run.")
+                f"(quantized={self.dtype is None}, attention requested={self.attn or 'default'}, "
+                f"in use={self.attn_effective}). "
+                + ("Try --builder_attn eager. " if self.attn != "eager" else "")
+                + "Next: --builder_dtype float32, or run diagnose_local_builder.py on this machine. "
+                  "Stopping now: a CUDA error mid-game would break the run.")
         print("[builder] local model check passed (finite logits)", flush=True)
 
     # ── prompt ────────────────────────────────────────────────────────
