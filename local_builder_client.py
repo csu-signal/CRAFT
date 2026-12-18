@@ -46,8 +46,8 @@ class LocalChatClient:
         load_kwargs = {"device_map": device_map, "trust_remote_code": trust_remote_code}
         # attn: "eager" / "sdpa" / None (transformers' default). Gemma models can produce
         # nan with sdpa attention; eager is the implementation Google recommends for them.
-        if attn:
-            load_kwargs["attn_implementation"] = attn
+        # It is applied AFTER loading (below), exactly as diagnose_local_builder.py does:
+        # load-time attn_implementation set up Gemma 4's combined model differently.
         self.attn = attn
         if quantize in ("4bit", "8bit"):
             from transformers import BitsAndBytesConfig
