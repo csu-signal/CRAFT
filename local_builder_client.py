@@ -26,7 +26,7 @@ class _Completions:
 
 
 class LocalChatClient:
-    def __init__(self, path, base_model=None, quantize=None, dtype="auto", device_map="auto",
+    def __init__(self, path, base_model=None, quantize=None, dtype="auto", device_map="single",
                  trust_remote_code=False, sample=False, check=True, attn=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -43,6 +43,19 @@ class LocalChatClient:
         else:
             base = path
 
+        # device_map "single" (default): the whole model on ONE GPU, the one with the most free
+        # memory. Splitting across GPUs ("auto") gave intermittent inf/nan on two PCIe-linked
+        # RTX PRO 6000s (bad data passed between the cards), so it is opt-in only.
+        if device_map == "single":
+            if torch.cuda.is_available():
+                free = [torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count())]
+                gpu = max(range(len(free)), key=lambda i: free[i])
+                device_map = {"": gpu}
+                print(f"[builder] placing the whole model on cuda:{gpu} "
+                      f"({free[gpu] / 2**30:.0f} GiB free)", flush=True)
+            else:
+                device_map = None
+        self.device_map = device_map
         load_kwargs = {"device_map": device_map, "trust_remote_code": trust_remote_code}
         # attn: "eager" / "sdpa" / None (transformers' default). Gemma models can produce
         # nan with sdpa attention; eager is the implementation Google recommends for them.
@@ -75,7 +88,45 @@ class LocalChatClient:
         # The adapter folder usually carries the fine-tune's tokenizer / chat template.
         tok_src = path if (is_adapter and os.path.isfile(os.path.join(path, "tokenizer_config.json"))) else base
         self.tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=trust_remote_code)
-        model = AutoModelForCausalLM.from_pretrained(base, **load_kwargs)
+        if not getattr(self.tokenizer, "chat_template", None):
+            # Vision-language models (e.g. Qwen2.5-VL) often keep the chat template with
+            # their processor (chat_template.json), not the tokenizer.
+            tmpl, where = None, None
+            for d in dict.fromkeys([tok_src, path, base]):          # the folder's own template files first
+                jinja, js = os.path.join(d, "chat_template.jinja"), os.path.join(d, "chat_template.json")
+                if os.path.isfile(jinja):
+                    tmpl, where = open(jinja).read(), jinja
+                elif os.path.isfile(js):
+                    with open(js) as f:
+                        tmpl, where = json.load(f).get("chat_template"), js
+                if tmpl:
+                    break
+            if not tmpl:
+                try:
+                    from transformers import AutoProcessor
+                    tmpl = getattr(AutoProcessor.from_pretrained(tok_src, trust_remote_code=trust_remote_code),
+                                   "chat_template", None)
+                    where = "the model's processor"
+                except Exception as e:  # noqa: BLE001
+                    print(f"[builder] could not load a processor for its chat template ({str(e)[:150]})")
+            if tmpl:
+                self.tokenizer.chat_template = tmpl
+                print(f"[builder] chat template taken from {where}", flush=True)
+            else:
+                raise SystemExit(f"[builder] {path} has no chat template (tokenizer, chat_template.jinja/.json "
+                                 f"or processor); the Builder's prompts can't be formatted for it.")
+        try:
+            model = AutoModelForCausalLM.from_pretrained(base, **load_kwargs)
+            self.model_class = "AutoModelForCausalLM"
+        except ValueError as e:
+            if "Unrecognized configuration class" not in str(e):
+                raise
+            # Vision-language models (Qwen2.5-VL, ...) are not causal-LM classes in
+            # transformers; their image-text-to-text class takes text-only prompts fine.
+            from transformers import AutoModelForImageTextToText
+            model = AutoModelForImageTextToText.from_pretrained(base, **load_kwargs)
+            self.model_class = "AutoModelForImageTextToText"
+        print(f"[builder] loaded {type(model).__name__} via {self.model_class}", flush=True)
         if is_adapter:
             from peft import PeftModel
             model = PeftModel.from_pretrained(model, path)
@@ -142,17 +193,15 @@ class LocalChatClient:
         """One forward pass before any game: stop now if the model produces inf/nan."""
         ids = self._input_ids([{"role": "user", "content": "Place a small blue block in the corner."}])
         ids = ids.to(self.model.device)
+        # Several passes on the same input: a broken model can be bad only some of the time
+        # (Gemma 4 in bfloat16 gave [False, True, False]), so every pass must be finite.
         finite = []
-        for _ in range(3):   # the first pass alone may be bad if something is set up lazily on first use
+        for _ in range(5):
             with self.torch.no_grad():
                 logits = self.model(ids).logits[0, -1].float()
             finite.append(bool(self.torch.isfinite(logits).all()))
         print(f"[builder] check passes finite: {finite}", flush=True)
-        if finite[-1] and not finite[0]:
-            print("[builder] NOTE: only the FIRST forward pass gave inf/nan; later passes are finite. "
-                  "Treating this as one-time warm-up and continuing (the warm-up pass is already done).",
-                  flush=True)
-        if not finite[-1]:
+        if not all(finite):
             bad_layer = self._first_bad_layer(ids)
             print(f"[builder] first non-finite layer output: {bad_layer}", flush=True)
             raise SystemExit(
