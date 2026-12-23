@@ -266,6 +266,9 @@ class BuilderAgent:
         # Ollama's OpenAI-compatible endpoint honours ("none" = no thinking). None = not sent.
         self.reasoning_effort = os.environ.get("BUILDER_REASONING_EFFORT") or None
         self.last_reasoning_chars = 0   # length of the last reply's separate reasoning text
+        # OpenAI reasoning models (GPT-5 family, o-series) reject max_tokens and want
+        # max_completion_tokens; switched on the first time the API says so (logged).
+        self._use_max_completion = False
 
     def _create(self, **kwargs):
         """
@@ -278,20 +281,34 @@ class BuilderAgent:
             kwargs.setdefault("max_tokens", 1024)
         if self._drop_temperature:
             kwargs.pop("temperature", None)
-        if self.reasoning_effort and self.provider == "ollama":
+        if self.reasoning_effort and self.provider in ("ollama", "openai"):
+            # Ollama: thinking on/off. OpenAI reasoning models (GPT-5 family): reasoning effort.
             kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}),
                                     "reasoning_effort": self.reasoning_effort}
-        try:
-            resp = self.client.chat.completions.create(**kwargs)
-        except BadRequestError as e:
-            if "temperature" in kwargs and "temperature" in str(e).lower():
-                self._drop_temperature = True
-                print(f"[builder] {self.model_name} rejected temperature; "
-                      f"using the model default from now on ({str(e)[:120]})")
-                kwargs.pop("temperature")
+        if self._use_max_completion and "max_tokens" in kwargs:
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+        for _ in range(3):   # at most: drop temperature, switch the token-limit name, succeed
+            try:
                 resp = self.client.chat.completions.create(**kwargs)
-            else:
+                break
+            except BadRequestError as e:
+                msg = str(e).lower()
+                if "max_tokens" in kwargs and "max_completion_tokens" in msg:
+                    self._use_max_completion = True
+                    kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                    print(f"[builder] {self.model_name} wants max_completion_tokens instead of max_tokens; "
+                          f"switching for the rest of the run (it also counts reasoning tokens)")
+                    continue
+                if "temperature" in kwargs and "temperature" in msg:
+                    self._drop_temperature = True
+                    print(f"[builder] {self.model_name} rejected temperature; "
+                          f"using the model default from now on ({str(e)[:120]})")
+                    kwargs.pop("temperature")
+                    continue
                 raise
+        else:
+            raise RuntimeError(f"[builder] {self.model_name}: request still rejected after adjusting "
+                               f"temperature / token-limit parameters")
         self.last_reasoning_chars = self._reasoning_chars(resp)
         return resp
 

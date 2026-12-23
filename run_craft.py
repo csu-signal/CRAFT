@@ -197,6 +197,7 @@ def chair_history_only_directors(conversation_history: list[str], max_chars=2000
 #   policy   -- the policy's pick (only if a policy is loaded)
 #   random   -- a uniform draw from the speaking directors
 #   opencells -- the speaking director whose wall has the most cells still to fill
+#   policy_top2 / opencells_top2 -- the two highest-ranked speaking directors (lowest dropped)
 # The game's --conditions value decides which one the Builder actually hears;
 # all three are logged in turn_data['utterance_selection'] regardless.
 #
@@ -204,10 +205,15 @@ def chair_history_only_directors(conversation_history: list[str], max_chars=2000
 # director's message. Only the Builder's input is restricted.
 
 DIRECTOR_IDS = ("D1", "D2", "D3")
-CONDITIONS = ("baseline", "policy", "random", "opencells")
+CONDITIONS = ("baseline", "policy", "random", "opencells", "policy_top2", "opencells_top2")
+# Top-two conditions: the Builder hears the two highest-ranked speaking directors and the
+# lowest-ranked one is dropped (ranked by the policy's scores, or by open cells).
+TOP2_CONDITIONS = ("policy_top2", "opencells_top2")
 # Older name for 'baseline', still accepted on the command line, plus spellings of opencells.
 CONDITION_ALIASES = {"all": "baseline", "open_cells": "opencells", "open-cells": "opencells",
-                     "most_open": "opencells"}
+                     "most_open": "opencells", "policytop2": "policy_top2",
+                     "policy-top2": "policy_top2", "opencellstop2": "opencells_top2",
+                     "opencells-top2": "opencells_top2"}
 SILENT_MESSAGES = {"", "no message provided", "none", "null", "n/a"}
 
 
@@ -273,6 +279,21 @@ def open_cells_pick(counts, pool, seed, *identity):
     if len(tied) == 1:
         return tied[0], tied
     return random_pick(seed, "opencells", *identity, pool=tied), tied
+
+
+def drop_lowest(rank_key, pool, seed, label, *identity):
+    """
+    Top-two selection: (kept, dropped, tied_for_lowest). With three speaking directors
+    the lowest by rank_key(d) is dropped (higher = better); a tie for lowest is broken by
+    a seeded draw. With two or fewer speaking, nobody is dropped.
+    """
+    pool = list(pool)
+    if len(pool) <= 2:
+        return pool, None, []
+    low = min(rank_key(d) for d in pool)
+    lowest = sorted(d for d in pool if rank_key(d) == low)
+    dropped = lowest[0] if len(lowest) == 1 else random_pick(seed, label + "-drop", *identity, pool=lowest)
+    return [d for d in pool if d != dropped], dropped, (lowest if len(lowest) > 1 else [])
 
 
 def random_pick(seed, *identity, pool: List[str]) -> Optional[str]:
@@ -941,6 +962,10 @@ def condition_tag(condition, policy_path=None, random_seed=0, policy_filter=True
         return f"cond-random-rseed{random_seed}{rec}"
     if condition == "opencells":
         return f"cond-opencells{rec}"
+    if condition == "policy_top2":
+        return f"cond-policytop2-{Path(policy_path).stem}{rec}"
+    if condition == "opencells_top2":
+        return f"cond-opencellstop2{rec}"
     return "cond-baseline"
 
 
@@ -1200,6 +1225,7 @@ def run_craft_experiments(
         'builder_local_dtype': getattr(LOCAL_BUILDER, 'dtype', None),
         'builder_local_sampling': getattr(LOCAL_BUILDER, 'sample', None),
         'builder_local_attn': getattr(LOCAL_BUILDER, 'attn', None),
+        'builder_local_device_map': str(getattr(LOCAL_BUILDER, 'device_map', None)) if LOCAL_BUILDER else None,
         'prompt_cache': PROMPT_CACHE["enabled"],
         'prompt_cache_ttl': PROMPT_CACHE["ttl"] if PROMPT_CACHE["enabled"] else None,
         'completion_rule': COMPLETION_RULE,
@@ -1496,6 +1522,10 @@ def run_single_game(
         'opencells_picks': {d: 0 for d in DIRECTOR_IDS},
         'opencells_ties_broken_randomly': 0,
         'policy_equals_opencells': 0,
+        'policy_top2_dropped': {d: 0 for d in DIRECTOR_IDS},
+        'opencells_top2_dropped': {d: 0 for d in DIRECTOR_IDS},
+        'top2_ties_for_lowest_broken_randomly': 0,
+        'top2_nobody_dropped': 0,       # two or fewer directors spoke
         'policy_argmax_was_silent': 0,
         'builder_heard_single_director': 0,
         'no_director_spoke': 0,
@@ -1621,6 +1651,8 @@ def run_single_game(
                 'policy': None,
                 'random': None,
                 'opencells': None,
+                'policy_top2': None,
+                'opencells_top2': None,
             }
 
             policy_choice = None
@@ -1671,18 +1703,58 @@ def run_single_game(
                 print("  [OPENCELLS] open " + " ".join(f"{d}={oc_counts[d]['open']}" for d in DIRECTOR_IDS)
                       + f" -> {opencells_choice}" + (f" (tie {oc_tied}, seeded draw)" if len(oc_tied) > 1 else ""))
 
+            # Top-two picks: drop the lowest-ranked speaking director (logged every turn;
+            # drive the Builder in the policy_top2 / opencells_top2 conditions).
+            ident = (structure_data['id'], run, turn + 1)
+            top2 = {}
+            if selection['policy'] is not None and speaking:
+                sc = selection['policy']['scores']
+                kept, dropped, tied = drop_lowest(lambda d: sc[d], speaking, random_seed, "policy_top2", *ident)
+                top2['policy_top2'] = {'method': 'policy_top2', 'kept': kept, 'dropped': dropped,
+                                       'ranking': sorted(speaking, key=lambda d: -sc[d]),
+                                       'scores': {d: sc[d] for d in speaking}, 'tied_for_lowest': tied}
+            if speaking:
+                oc_key = lambda d: (oc_counts[d]['open'], oc_counts[d]['mismatched'])
+                kept, dropped, tied = drop_lowest(oc_key, speaking, random_seed, "opencells_top2", *ident)
+                top2['opencells_top2'] = {'method': 'opencells_top2', 'kept': kept, 'dropped': dropped,
+                                          'ranking': sorted(speaking, key=lambda d: oc_key(d), reverse=True),
+                                          'counts': {d: oc_counts[d] for d in speaking}, 'tied_for_lowest': tied}
+            for name, t2 in top2.items():
+                t2['utterance'] = "\n".join(f"{d}: {messages[d]}" for d in DIRECTOR_IDS if d in t2['kept'])
+                selection[name] = t2
+                if t2['dropped']:
+                    selection_counts[f'{name}_dropped'][t2['dropped']] += 1
+                print(f"  [{name.upper()}] keep {t2['kept']}"
+                      + (f", drop {t2['dropped']}" if t2['dropped'] else ", nobody dropped (<=2 spoke)")
+                      + (f" (tie for lowest {t2['tied_for_lowest']}, seeded draw)" if t2['tied_for_lowest'] else ""))
+
             # What the Builder actually hears this turn.
             chosen = None
+            top2_kept = None
             if condition == "policy" and policy_choice is not None:
                 chosen, used_method = policy_choice, 'policy'
             elif condition == "random" and random_choice is not None:
                 chosen, used_method = random_choice, 'random'
             elif condition == "opencells" and opencells_choice is not None:
                 chosen, used_method = opencells_choice, 'opencells'
+            elif condition in TOP2_CONDITIONS and selection.get(condition) is not None:
+                top2_kept, used_method = selection[condition]['kept'], condition
+                selection_counts['top2_nobody_dropped'] += int(selection[condition]['dropped'] is None)
+                selection_counts['top2_ties_for_lowest_broken_randomly'] += int(
+                    bool(selection[condition]['tied_for_lowest']))
             else:
                 used_method = 'baseline'   # 'baseline', or no director spoke (nothing to select from)
             builder_note = None
-            if chosen is not None and policy_filter:
+            if top2_kept is not None and policy_filter:
+                # Top two (default filter): only the two kept directors' messages.
+                builder_discussion = selection[used_method]['utterance']
+                builder_heard = list(top2_kept)
+            elif top2_kept is not None:
+                # --no_policy_filter: everyone, plus a recommendation naming the top two.
+                builder_discussion = director_discussion_full
+                builder_heard = list(speaking)
+                builder_note = recommend_template.format(director="'s and ".join(top2_kept))   # "D1's and D3's"
+            elif chosen is not None and policy_filter:
                 # Filter (default): only the chosen director's message.
                 builder_discussion = selection[used_method]['utterance']
                 builder_heard = [chosen]
@@ -1705,13 +1777,14 @@ def run_single_game(
             selection['used_method'] = used_method
             selection['policy_filter'] = policy_filter
             selection['chosen_director'] = chosen
+            selection['top2_kept'] = top2_kept
             selection['builder_heard'] = builder_heard
             selection['builder_input'] = builder_discussion
             selection['builder_note'] = builder_note
             turn_data['utterance_selection'] = selection
             turn_data['director_discussion_used'] = builder_discussion
             print(f"  [SELECTION] condition={condition} used={used_method} builder hears {builder_heard}"
-                  + (f" + recommendation of {chosen}" if builder_note else ""))
+                  + (f" + recommendation of {chosen or ' and '.join(top2_kept or [])}" if builder_note else ""))
 
             oracle_moves = None
             if use_oracle:
@@ -1812,6 +1885,9 @@ def run_single_game(
             cValues['Policy Choice'] = policy_choice if policy_choice else "N/A"
             cValues['Random Choice'] = random_choice if random_choice else "N/A"
             cValues['Open Cells Choice'] = opencells_choice if opencells_choice else "N/A"
+            for name, label in (('policy_top2', 'Policy Top2 Dropped'), ('opencells_top2', 'Open Cells Top2 Dropped')):
+                t2 = selection.get(name)
+                cValues[label] = (t2['dropped'] or "none") if t2 else "N/A"
             cValues['Builder Attempts'] = attempts
             cValues['Parse Failed'] = parse_failed
             cValues['Rejected Reasons'] = ",".join(
@@ -2046,6 +2122,10 @@ if __name__ == "__main__":
     parser.add_argument("--builder_attn", choices=["eager", "sdpa"], default=None,
                         help="(--builder_path) Attention implementation. Default: transformers' choice. "
                              "Use eager if the model produces inf/nan (common for Gemma).")
+    parser.add_argument("--builder_multi_gpu", action="store_true",
+                        help="(--builder_path) Let transformers split the Builder across all visible GPUs "
+                             "(device_map=auto). Default: the whole model on the one GPU with the most "
+                             "free memory; splitting gave corrupted (inf/nan) results on PCIe-linked cards.")
     parser.add_argument("--builder_sample", action="store_true",
                         help="(--builder_path) Sample at the Builder's requested temperature (0.1) instead "
                              "of decoding greedily.")
@@ -2121,8 +2201,10 @@ if __name__ == "__main__":
                              "'baseline' (Builder hears every director, the original game), 'policy' "
                              "(Builder hears only the policy's pick), 'random' (Builder hears one random "
                              "director), 'opencells' (Builder hears the director whose wall has the most "
-                             "cells still to fill). E.g. 'baseline,policy,random,opencells'. 'all' is "
-                             "accepted as an old name for 'baseline'. Default: baseline")
+                             "cells still to fill), 'policy_top2' / 'opencells_top2' (Builder hears the two "
+                             "highest-ranked directors; the lowest-ranked is dropped). E.g. "
+                             "'baseline,policy,policy_top2'. 'all' is accepted as an old name for "
+                             "'baseline'. Default: baseline")
     parser.add_argument("--policy_path",    type=str, default=None,
                         help="Trained index policy (.pt). Required for the 'policy' condition; if given, "
                              "the policy's pick is also logged (not used) in the other conditions.")
@@ -2182,7 +2264,8 @@ if __name__ == "__main__":
         from local_builder_client import LocalChatClient
         LOCAL_BUILDER = LocalChatClient(args.builder_path, base_model=args.builder_base,
                                         quantize=args.builder_quantize, dtype=args.builder_dtype,
-                                        sample=args.builder_sample, attn=args.builder_attn)
+                                        sample=args.builder_sample, attn=args.builder_attn,
+                                        device_map="auto" if args.builder_multi_gpu else "single")
         if args.builder == parser.get_default("builder"):     # --builder not given: name it after the folder
             args.builder = "local-" + Path(args.builder_path.rstrip("/")).name
     BUILDER_MODEL = args.builder
@@ -2239,8 +2322,8 @@ if __name__ == "__main__":
     bad = [c for c in CONDITIONS_TO_RUN if c not in CONDITIONS]
     if bad:
         raise ValueError(f"Unknown condition(s) {bad}. Choose from {list(CONDITIONS)}")
-    if "policy" in CONDITIONS_TO_RUN and not args.policy_path:
-        raise ValueError("The 'policy' condition needs --policy_path.")
+    if ("policy" in CONDITIONS_TO_RUN or "policy_top2" in CONDITIONS_TO_RUN) and not args.policy_path:
+        raise ValueError("The 'policy' and 'policy_top2' conditions need --policy_path.")
     if "{director}" not in args.recommend_template:
         raise ValueError("--recommend_template must contain {director}.")
     if args.no_policy_filter:
