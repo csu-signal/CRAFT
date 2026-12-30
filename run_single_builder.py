@@ -1018,10 +1018,10 @@ if __name__ == "__main__":
     # structure before 
     # as close as we can be to the existing prompt
     # saving off satisfication after new move (comparing to factual averages)
-    with open(f"/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json", 'r') as file:
+    with open(f"/CRAFT/CRAFT/data/structures_dataset_20.json", 'r') as file:
         structData = json.load(file)
 
-    folder_path = Path("/home/hannah/CRAFT/CRAFT/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/validation")
+    folder_path = Path("/CRAFT/CRAFT/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/validation")
     aggregated_data = []
     ds = load_dataset("Abhijnan/craft-benchmark-lean")
 
@@ -1114,7 +1114,7 @@ if __name__ == "__main__":
         })
 
     for k in all_turns_counter:
-        with open(f"/home/hannah/CRAFT/CRAFT/gittenExperiments/counterfactuals/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/{k}.json", "a", encoding="utf-8") as f:
+        with open(f"/CRAFT/CRAFT/gittenExperiments/counterfactuals/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/{k}.json", "a", encoding="utf-8") as f:
                 json.dump(
                     all_turns_counter[k],
                     f,

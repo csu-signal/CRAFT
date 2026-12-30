@@ -46,7 +46,7 @@ import json
 from collections import defaultdict
 from structure_generator_v2 import get_director_views as get_director_views_fn
 
-DATASET = "/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json"
+DATASET = "/CRAFT/CRAFT/data/structures_dataset_20.json"
 
 with open(DATASET) as f:
     data = json.load(f)

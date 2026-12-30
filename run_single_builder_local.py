@@ -66,9 +66,9 @@ Setup
 Usage
 -----
     python run_single_builder_local.py \
-        --divergence-dir /home/hannah/CRAFT/CRAFT/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/validation \
-        --structures    /home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json \
-        --out-dir       /home/hannah/CRAFT/CRAFT/gittenExperiments/counterfactuals/local_qwen7b_seed42 \
+        --divergence-dir /home/F/CRAFT/CRAFT/divergenceData_policy_seed42_kl0.1_closs0.01_nosamp_hpt0.4/validation \
+        --structures    /CRAFT/CRAFT/data/structures_dataset_20.json \
+        --out-dir       /CRAFT/CRAFT/gittenExperiments/counterfactuals/local_qwen7b_seed42 \
         --model         qwen2.5:7b-instruct \
         --arms both \
         --limit 20                     # smoke test first, then drop --limit

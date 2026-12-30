@@ -2131,7 +2131,7 @@ if __name__ == "__main__":
                              "of decoding greedily.")
     parser.add_argument("--builderPrompt",  type=str, default="Base",
                             help="Builder prompt add in name")
-    parser.add_argument("--dataset",        type=str, default="/home/hannah/CRAFT/CRAFT/data/structures_dataset_20.json",
+    parser.add_argument("--dataset",        type=str, default="/CRAFT/CRAFT/data/structures_dataset_20.json",
                         help="Path to structures dataset JSON")
     parser.add_argument("--output",         type=str, default=None,
                         help="Output directory (default: auto-generated from builder model)")

@@ -328,7 +328,7 @@ class TaskProgressTracker:
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-ROOT_DIR = Path("/home/hannah/CRAFT/CRAFT/craft_results/api/experiment1/gemini-3-flash-preview_gpt-5.4-mini").parent
+ROOT_DIR = Path("/CRAFT/CRAFT/craft_results/api/experiment1/gemini-3-flash-preview_gpt-5.4-mini").parent
 
 RUN_FILTER = 3
 N_TURNS = 20
